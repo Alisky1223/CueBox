@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_NAME, MAX_TEXT, REACTIONS, chatMessage, reactionMessage, readChat } from "../src/party/chat.js";
+import {
+  ChatDelivery,
+  MAX_NAME,
+  MAX_PENDING_CHAT,
+  MAX_TEXT,
+  REACTIONS,
+  chatMessage,
+  reactionMessage,
+  readChat,
+} from "../src/party/chat.js";
 import { makeCode, parseCode } from "../src/party/code.js";
 import { HEARTBEAT_MS, SyncSession } from "../src/party/sync.js";
 
@@ -39,7 +48,7 @@ function fakeMedia(duration = 100) {
   return m;
 }
 
-function pair({ hostDuration = 100, guestDuration = 100 } = {}) {
+function pair({ hostDuration = 100, guestDuration = 100, hostResumeAt, guestResumeAt } = {}) {
   let clock = 0;
   const now = () => clock;
   const queue = [];
@@ -57,6 +66,7 @@ function pair({ hostDuration = 100, guestDuration = 100 } = {}) {
   const host = new SyncSession({
     media: hostMedia,
     leader: true,
+    resumeAt: hostResumeAt,
     now,
     onVideoLink: hostLink,
     send: (m) => queue.push([guest, m]),
@@ -64,6 +74,7 @@ function pair({ hostDuration = 100, guestDuration = 100 } = {}) {
   const guest = new SyncSession({
     media: guestMedia,
     leader: false,
+    resumeAt: guestResumeAt,
     now,
     onMismatch,
     onVideoLink: guestLink,
@@ -93,6 +104,31 @@ describe("SyncSession", () => {
     p.flush();
     expect(p.guestMedia.playing).toBe(true);
     expect(p.guestMedia.time).toBeCloseTo(42, 1);
+  });
+
+  it.each([
+    [3000, 2000, "host"],
+    [1000, 2000, "guest"],
+    [null, 2000, "guest"],
+    [2000, 2000, "host"],
+  ])("restores one current snapshot from the %s / %s changes", (hostResumeAt, guestResumeAt, winner) => {
+    const p = pair({ hostResumeAt, guestResumeAt });
+    const sender = p[`${winner}Media`];
+    sender.seek(15);
+    sender.seek(40);
+    sender.seek(65);
+    sender.play();
+    sender.setRate(1.5);
+    const receiver = p[winner === "host" ? "guestMedia" : "hostMedia"];
+    const seek = vi.spyOn(receiver, "seek");
+    p.host.start();
+    p.guest.start();
+    p.flush();
+    expect(seek).toHaveBeenCalledExactlyOnceWith(65);
+    expect(receiver.playing).toBe(true);
+    expect(receiver.rate).toBe(1.5);
+    p.advance(HEARTBEAT_MS);
+    expect(seek).toHaveBeenCalledTimes(1);
   });
 
   it("relays play, pause, seek and speed from either side", () => {
@@ -338,5 +374,78 @@ describe("chat messages", () => {
     expect(readChat({ t: "chat", text: "" })).toBeNull();
     expect(readChat({ t: "state", playing: true })).toBeNull();
     expect(readChat(null)).toBeNull();
+  });
+});
+
+describe("chat delivery", () => {
+  function peer() {
+    const wire = [];
+    const receive = vi.fn();
+    const updateStatus = vi.fn();
+    const send = vi.fn((msg) => {
+      wire.push(msg);
+      return true;
+    });
+    const chat = new ChatDelivery({ send, receive, updateStatus });
+    return { chat, wire, send, receive, updateStatus };
+  }
+
+  it("resends unacknowledged text in order and displays a retransmission only once", () => {
+    const a = peer();
+    const b = peer();
+    a.chat.connect(b.chat.id);
+    b.chat.connect(a.chat.id);
+    a.chat.sendText(chatMessage("first", "A"));
+    b.chat.receive(a.wire.shift());
+    b.wire.length = 0; // The connection drops before the ack arrives.
+    a.chat.disconnect();
+    b.chat.disconnect();
+    a.chat.sendText(chatMessage("second", "A"));
+    expect(a.wire).toHaveLength(0);
+
+    a.chat.connect(b.chat.id);
+    b.chat.connect(a.chat.id);
+    expect(a.wire.map((msg) => msg.text)).toEqual(["first", "second"]);
+    for (const msg of a.wire.splice(0)) b.chat.receive(msg);
+    expect(b.receive.mock.calls.map(([msg]) => msg.text)).toEqual(["first", "second"]);
+    expect(b.wire).toHaveLength(2);
+    for (const ack of b.wire) a.chat.receive(ack);
+    expect(a.updateStatus.mock.calls).toEqual([
+      [1, "Delivered"],
+      [2, "Delivered"],
+    ]);
+    a.chat.disconnect();
+    a.chat.connect(b.chat.id);
+    expect(a.wire).toHaveLength(0);
+  });
+
+  it("does not deliver pending text to a replacement partner", () => {
+    const a = peer();
+    const b = peer();
+    a.chat.connect(b.chat.id);
+    a.chat.disconnect();
+    a.chat.sendText(chatMessage("for B", "A"));
+    a.chat.connect(peer().chat.id);
+    expect(a.wire).toHaveLength(0);
+    expect(a.updateStatus).toHaveBeenCalledWith(1, "Not delivered");
+  });
+
+  it("ignores an ack addressed to a different sender", () => {
+    const a = peer();
+    const b = peer();
+    a.chat.connect(b.chat.id);
+    a.chat.sendText(chatMessage("pending", "A"));
+    a.chat.receive({ t: "chat-ack", seq: 1, from: b.chat.id, to: b.chat.id });
+    expect(a.updateStatus).not.toHaveBeenCalled();
+  });
+
+  it("reports unconfirmed delivery for older clients and bounds the offline queue", () => {
+    const a = peer();
+    a.chat.connect(undefined);
+    expect(a.chat.sendText(chatMessage("legacy", "A"))).toEqual({ status: "Unconfirmed" });
+    expect(a.wire).toEqual([chatMessage("legacy", "A")]);
+    a.chat.disconnect();
+    for (let i = 0; i < MAX_PENDING_CHAT; i++) expect(a.chat.sendText(chatMessage("pending", "A"))).toBeTruthy();
+    expect(a.chat.sendText(chatMessage("full", "A"))).toBeNull();
   });
 });

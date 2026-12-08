@@ -45,14 +45,28 @@ export class SyncSession {
    * @param {Media} options.media
    * @param {(msg: object) => void} options.send
    * @param {boolean} options.leader
+   * @param {string} [options.chatId] chat identity for the current room
+   * @param {number|null} [options.resumeAt] time of the latest local playback change during the outage
    * @param {(local: number, remote: number) => void} [options.onMismatch] called when the two videos' lengths differ
    * @param {(url: string) => void} [options.onVideoLink] opens a video shared by the partner
    * @param {() => number} [options.now] clock in ms
    */
-  constructor({ media, send, leader, onMismatch = () => {}, onVideoLink = () => {}, now = () => Date.now() }) {
+  constructor({
+    media,
+    send,
+    leader,
+    chatId,
+    resumeAt = null,
+    onMismatch = () => {},
+    onVideoLink = () => {},
+    now = () => Date.now(),
+  }) {
     this.media = media;
     this.send = send;
     this.leader = leader;
+    this.chatId = chatId;
+    this.resumeAt = resumeAt;
+    this.resumeFromGuest = false;
     this.onMismatch = onMismatch;
     this.onVideoLink = onVideoLink;
     this.now = now;
@@ -90,7 +104,7 @@ export class SyncSession {
     this.expected = null;
     this.send(this.hello());
     this.checkDuration();
-    if (this.leader && this.ready) this.send(this.state("state"));
+    this.sendReadyState();
   }
 
   /** Let the partner know while this viewer opens a different video. */
@@ -113,6 +127,7 @@ export class SyncSession {
     this.remoteDuration = null;
     this.expected = null;
     this.lastLocal = -Infinity;
+    this.resumeFromGuest = false;
   }
 
   /** Call on the video's play, pause, seeked and ratechange events. */
@@ -127,6 +142,11 @@ export class SyncSession {
       case "hello":
         if (msg.duration !== null && (!Number.isFinite(msg.duration) || msg.duration < 0)) return;
         if (this.remoteCanShareVideo === null) {
+          if (Object.hasOwn(msg, "resumeAt")) {
+            const guestAt = this.leader ? msg.resumeAt : this.resumeAt;
+            const hostAt = this.leader ? this.resumeAt : msg.resumeAt;
+            this.resumeFromGuest = Number.isFinite(guestAt) && (!Number.isFinite(hostAt) || guestAt > hostAt);
+          }
           this.remoteCanShareVideo = msg.canShareVideo === true;
           if (!this.remoteCanShareVideo && this.linkVersion) {
             this.linkVersion = 0;
@@ -137,7 +157,7 @@ export class SyncSession {
         if ((msg.linkVersion ?? 0) !== this.linkVersion) return;
         this.remoteDuration = msg.duration;
         this.checkDuration();
-        if (this.leader && this.ready) this.send(this.state("state"));
+        this.sendReadyState();
         break;
       case "video-link": {
         const { linkVersion } = msg;
@@ -155,7 +175,13 @@ export class SyncSession {
         break;
       }
       case "state":
-        if ((msg.linkVersion ?? 0) === this.linkVersion) this.apply(msg, msg.playing ? ACTION_DRIFT : PAUSED_DRIFT);
+        if (
+          (msg.linkVersion ?? 0) === this.linkVersion &&
+          this.apply(msg, msg.playing ? ACTION_DRIFT : PAUSED_DRIFT) &&
+          this.leader
+        ) {
+          this.resumeFromGuest = false;
+        }
         break;
       case "tick":
         if (
@@ -180,7 +206,20 @@ export class SyncSession {
   }
 
   hello(duration = this.media.ready ? this.media.duration : null) {
-    return { t: "hello", duration, canShareVideo: true, linkVersion: this.linkVersion };
+    return {
+      t: "hello",
+      duration,
+      canShareVideo: true,
+      linkVersion: this.linkVersion,
+      chatId: this.chatId,
+      resumeAt: this.resumeAt,
+    };
+  }
+
+  sendReadyState() {
+    if (!this.ready || this.leader === this.resumeFromGuest) return;
+    const sent = this.send(this.state("state"));
+    if (!this.leader && sent !== false) this.resumeFromGuest = false;
   }
 
   state(t) {
@@ -189,7 +228,7 @@ export class SyncSession {
   }
 
   heartbeat() {
-    if (this.leader && this.ready) this.send(this.state("tick"));
+    if (this.leader && this.ready && !this.resumeFromGuest) this.send(this.state("tick"));
   }
 
   ping() {
@@ -219,6 +258,7 @@ export class SyncSession {
     } finally {
       this.applying = false;
     }
+    return true;
   }
 
   isEcho() {

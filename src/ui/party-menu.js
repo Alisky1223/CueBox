@@ -1,4 +1,4 @@
-import { readChat } from "../party/chat.js";
+import { ChatDelivery } from "../party/chat.js";
 import { parseCode } from "../party/code.js";
 import { PartyLink, describeError } from "../party/link.js";
 import { NetLog } from "../party/log.js";
@@ -18,8 +18,8 @@ const RELAYS_KEY = "partyRelays";
 const VOICE_RELAY_KEY = "partyVoiceRelay";
 const LOG_KEY = "partyLog";
 const SLOW_MS = 8000;
-const REJOIN_TRIES = 4;
 const REJOIN_GAP_MS = 2000;
+const MAX_REJOIN_GAP_MS = 30000;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const formatCode = (code) => `${code.slice(0, 3)} ${code.slice(3)}`;
@@ -68,8 +68,9 @@ export function initPartyMenu({
   const state = { status: "idle", role: null, error: "", lastCode: "", slow: false };
   let onStartScreen = true;
   let session = null;
-  let partnerTimer;
   let reconnectAttempt;
+  let paired = false;
+  let resumeAt = null;
   const relays = readRelays(load(RELAYS_KEY, null), load(ICE_KEY, null));
   const ice = () => activeRelay(relays);
   const saveRelays = () => save(RELAYS_KEY, relays);
@@ -90,11 +91,15 @@ export function initPartyMenu({
   const link = new PartyLink(
     {
       onOpen() {
-        const rejoined = Boolean(session) || state.status === "reconnecting";
+        const rejoined = paired || state.status === "reconnecting";
+        reconnectAttempt = null;
         endSession();
+        paired = true;
         session = new SyncSession({
           media,
           leader: state.role === "host",
+          chatId: delivery.id,
+          resumeAt,
           send: (msg) => link.send(msg),
           onVideoLink,
           onMismatch: (local, remote) =>
@@ -104,7 +109,6 @@ export function initPartyMenu({
             ),
         });
         session.start();
-        chat.setConnected(true);
         voiceUi.setConnected(true);
         voice.open(link, { leader: state.role === "host" });
         set({ status: "connected", error: "" });
@@ -112,11 +116,11 @@ export function initPartyMenu({
       },
       onMessage(msg) {
         if (msg.t.startsWith("rtc-")) return voice.receiveSignal(msg);
-        const incoming = readChat(msg);
-        if (incoming) chat.receive(incoming);
-        else if (session) {
+        if (msg.t === "hello") delivery.connect(msg.chatId);
+        if (!delivery.receive(msg) && session) {
           const wasReady = session.ready;
           session.receive(msg);
+          if (session.ready && !session.resumeFromGuest) resumeAt = null;
           if (session.ready !== wasReady) render();
         }
       },
@@ -126,6 +130,11 @@ export function initPartyMenu({
       onClose({ left }) {
         log.add("partner.lost", { left, role: state.role });
         endSession();
+        if (left) {
+          delivery.forgetPartner();
+          paired = false;
+          resumeAt = null;
+        }
         // The host keeps its code (and the chat so far) so the partner can rejoin.
         if (state.role === "host") {
           toast(left ? "Your partner left." : "Lost your partner. Waiting for them to reconnect…");
@@ -134,7 +143,6 @@ export function initPartyMenu({
         if (!left) {
           toast("Lost your partner. Waiting for them to reconnect…");
           set({ status: "reconnecting" });
-          partnerTimer = setTimeout(() => stopWithError("Lost the connection to your partner."), 30000);
           return;
         }
         toast("Your partner left.");
@@ -162,18 +170,33 @@ export function initPartyMenu({
   startTools.after(chatPanel);
   const voiceUi = initPartyVoice({ voice, button: micButton, modeSwitch: voiceMode, stage, startTools, menu });
 
-  const chat = initPartyChat({ stage, button: chatButton, panel: chatPanel, send: (msg) => link.send(msg) });
+  const chat = initPartyChat({
+    stage,
+    button: chatButton,
+    panel: chatPanel,
+    sendText: (msg) => (paired ? delivery.sendText(msg) : null),
+    sendReaction: (msg) => link.send(msg),
+  });
+  const delivery = new ChatDelivery({
+    send: (msg) => link.send(msg),
+    receive: chat.receive,
+    updateStatus: chat.updateStatus,
+  });
 
   const endSession = () => {
-    clearTimeout(partnerTimer);
     session?.stop();
     session = null;
-    chat.setConnected(false);
+    delivery.disconnect();
     voice.close();
     voiceUi.setConnected(false);
   };
 
-  for (const ev of ["play", "pause", "seeked", "ratechange"]) video.addEventListener(ev, () => session?.localChange());
+  for (const ev of ["play", "pause", "seeked", "ratechange"]) {
+    video.addEventListener(ev, () => {
+      if (paired && !link.connected && media.ready) resumeAt = Date.now();
+      session?.localChange();
+    });
+  }
   video.addEventListener("loadedmetadata", () => {
     if (!session) return;
     session.mediaLoaded();
@@ -184,7 +207,9 @@ export function initPartyMenu({
     session.mediaUnloaded();
     render();
   });
-  addEventListener("pagehide", () => link.leave());
+  addEventListener("pagehide", (event) => {
+    if (!event.persisted) stopWithError();
+  });
 
   const set = (patch) => {
     Object.assign(state, patch);
@@ -225,26 +250,33 @@ export function initPartyMenu({
     const attempt = (reconnectAttempt = {});
     set({ status: "reconnecting" });
     toast("Connection lost. Reconnecting…");
-    for (let i = 0; i < REJOIN_TRIES; i++) {
-      if (i) await wait(REJOIN_GAP_MS);
-      if (reconnectAttempt !== attempt) return;
-      logStart("--- rejoin", { try: i + 1 });
+    let delay = REJOIN_GAP_MS;
+    for (let count = 1; reconnectAttempt === attempt; count++) {
+      logStart("--- rejoin", { try: count });
       try {
         await link.reconnect();
-        if (reconnectAttempt === attempt && state.role === "host" && !link.connected) set({ status: "waiting" });
+        if (reconnectAttempt === attempt) {
+          reconnectAttempt = null;
+          if (state.role === "host" && !link.connected) set({ status: "waiting" });
+        }
         return;
       } catch (err) {
         if (reconnectAttempt !== attempt) return;
-        if (err.type === "room-full" || i === REJOIN_TRIES - 1) {
+        if (err.type === "room-full" || err.type === "bad-room") {
           return stopWithError(`Lost the connection to your partner. ${describeError(err)}`);
         }
       }
+      await wait(delay);
+      delay = Math.min(delay * 2, MAX_REJOIN_GAP_MS);
     }
   }
 
   function stopWithError(error = "") {
     reconnectAttempt = null;
+    paired = false;
+    resumeAt = null;
     endSession();
+    delivery.reset();
     chat.reset();
     link.leave();
     set({ status: "idle", role: null, error });
@@ -303,7 +335,8 @@ export function initPartyMenu({
         </details>`;
 
     menu.innerHTML = `${onStartScreen ? "" : '<div class="menu-title">Watch together</div>'}${body}`;
-    startTools.hidden = status !== "connected";
+    chat.setAvailable(paired);
+    startTools.hidden = !paired;
     button.classList.toggle("on", status === "connected");
     button.title = status === "connected" ? "Watch together · connected" : "Watch together";
   }

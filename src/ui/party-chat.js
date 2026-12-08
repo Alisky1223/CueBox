@@ -2,6 +2,7 @@ import { MAX_NAME, MAX_TEXT, REACTIONS, chatMessage, cleanName, reactionMessage 
 import { escapeHtml } from "./format.js";
 import { icon } from "./icons.js";
 import { load, save } from "./storage.js";
+import { toast } from "./toast.js";
 
 const BUBBLE_MS = 5000;
 const MAX_BUBBLES = 3;
@@ -10,9 +11,10 @@ const MAX_LOG = 200;
 const MAX_FLOATING = 12;
 
 /** Chat panel and on-video bubbles/reactions for Watch together; messages go out through `send`. */
-export function initPartyChat({ stage, button, panel, send }) {
+export function initPartyChat({ stage, button, panel, sendText, sendReaction }) {
   let name = cleanName(load("partyName", ""));
   let unread = 0;
+  const pending = new Map();
 
   panel.innerHTML = `
     <div class="chat-head">
@@ -66,6 +68,7 @@ export function initPartyChat({ stage, button, panel, send }) {
     log.append(line);
     while (log.children.length > MAX_LOG) log.firstChild.remove();
     if (atBottom || mine) log.scrollTop = log.scrollHeight;
+    return line;
   }
 
   function showBubble(who, text) {
@@ -97,16 +100,21 @@ export function initPartyChat({ stage, button, panel, send }) {
     e.preventDefault();
     const msg = chatMessage(form.elements.text.value, name);
     if (!msg) return;
-    send(msg);
-    addLine({ mine: true, text: msg.text });
+    const delivery = sendText(msg);
+    if (!delivery)
+      return toast("Chat can't queue this message right now. Your draft is still here.", { type: "error" });
+    const line = addLine({ mine: true, text: msg.text });
+    const status = document.createElement("small");
+    status.textContent = ` · ${delivery.status}`;
+    line.firstChild.append(status);
+    if (delivery.id !== undefined) pending.set(delivery.id, status);
     form.elements.text.value = "";
   });
   panel.addEventListener("click", (e) => {
     if (e.target.closest("[data-close]")) return setOpen(false);
     const emoji = e.target.closest("[data-emoji]")?.dataset.emoji;
     const msg = emoji && reactionMessage(emoji, name);
-    if (!msg) return;
-    send(msg);
+    if (!msg || !sendReaction(msg)) return;
     addLine({ mine: true, emoji });
     floatEmoji(emoji);
   });
@@ -123,9 +131,14 @@ export function initPartyChat({ stage, button, panel, send }) {
   button.onclick = () => setOpen(!isOpen());
 
   return {
-    setConnected(connected) {
-      button.hidden = !connected;
-      if (!connected) setOpen(false);
+    setAvailable(available) {
+      button.hidden = !available;
+      if (!available) setOpen(false);
+    },
+    updateStatus(id, status) {
+      const label = pending.get(id);
+      if (label) label.textContent = ` · ${status}`;
+      pending.delete(id);
     },
     /** Shows a validated incoming message (see readChat). */
     receive(incoming) {
@@ -135,6 +148,7 @@ export function initPartyChat({ stage, button, panel, send }) {
       if (!isOpen()) setUnread(unread + 1);
     },
     reset() {
+      pending.clear();
       log.replaceChildren(empty);
       bubbles.replaceChildren();
       setUnread(0);
