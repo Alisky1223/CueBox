@@ -1,7 +1,7 @@
 import { ChatDelivery } from "../party/chat.js";
 import { parseCode } from "../party/code.js";
 import { PartyLink, describeError } from "../party/link.js";
-import { NetLog } from "../party/log.js";
+import { NetLog, recordAppVersion, watchNetwork } from "../party/log.js";
 import { FREE_RELAY, activeRelay, customIceServer, readRelays } from "../party/net.js";
 import { SyncSession } from "../party/sync.js";
 import { VoiceChat } from "../party/voice.js";
@@ -100,7 +100,14 @@ export function initPartyMenu({
   const ice = () => activeRelay(relays);
   const saveRelays = () => save(RELAYS_KEY, relays);
   let netOpen = load(VOICE_RELAY_KEY, false) === true || relays.active !== FREE_RELAY;
-  const log = new NetLog({ load: () => load(LOG_KEY, []), save: (entries) => save(LOG_KEY, entries) });
+  let diagnosticsOpen = false;
+  const log = new NetLog({
+    load: () => load(LOG_KEY, []),
+    save: (entries) => save(LOG_KEY, entries),
+    saveDelayMs: 1000,
+  });
+  recordAppVersion(log);
+  watchNetwork(log);
 
   /** Starts a log section for one attempt, with what's known about this browser and network. */
   const logStart = (event, data) =>
@@ -125,6 +132,7 @@ export function initPartyMenu({
           leader: state.role === "host",
           chatId: delivery.id,
           resumeAt,
+          log,
           send: (msg) => link.send(msg),
           onVideoLink,
           onSharedVideo(status, reason) {
@@ -235,6 +243,7 @@ export function initPartyMenu({
     send: (msg) => link.send(msg),
     receive: chat.receive,
     updateStatus: chat.updateStatus,
+    log,
   });
 
   const endSession = () => {
@@ -289,6 +298,7 @@ export function initPartyMenu({
   });
   addEventListener("pagehide", (event) => {
     if (!event.persisted) stopWithError();
+    log.flush();
   });
 
   const set = (patch) => {
@@ -386,6 +396,13 @@ export function initPartyMenu({
     const note = (text) => `<p class="menu-note">${text}</p>`;
     const action = (name, iconName, label) =>
       `<button class="menu-item menu-action" data-action="${name}"><span class="menu-check">${icon(iconName)}</span><span class="menu-label">${label}</span></button>`;
+    const logControls = `
+      <p class="menu-note party-log-note">Connection timing and status for troubleshooting.</p>
+      <div class="party-log">
+        <button class="btn" type="button" data-action="log-copy">Copy log</button>
+        <button class="btn" type="button" data-action="log-save">Download</button>
+        <button class="btn" type="button" data-action="log-clear">Clear</button>
+      </div>`;
 
     let body;
     if (status === "busy")
@@ -418,14 +435,11 @@ export function initPartyMenu({
                 )
               : `${note("You can add a TURN server to help WebRTC connect on restricted networks.")}${relayFields()}`
           }
-          <p class="menu-note party-log-note">Connection log: what happened on recent attempts, to find out why connecting fails. No addresses or passwords are kept.</p>
-          <div class="party-log">
-            <button class="btn" type="button" data-action="log-copy">Copy log</button>
-            <button class="btn" type="button" data-action="log-save">Download</button>
-            <button class="btn" type="button" data-action="log-clear">Clear</button>
-          </div>
+          ${logControls}
         </details>`;
 
+    if (status !== "idle")
+      body += `<details class="party-net party-diagnostics"${diagnosticsOpen ? " open" : ""}><summary>Connection log</summary>${logControls}</details>`;
     menu.innerHTML = `${onStartScreen ? "" : '<div class="menu-title">Watch together</div>'}${body}`;
     chat.setAvailable(paired);
     startTools.hidden = !paired;
@@ -454,7 +468,8 @@ export function initPartyMenu({
   menu.addEventListener(
     "toggle",
     (e) => {
-      if (e.target.matches?.(".party-net")) netOpen = e.target.open;
+      if (e.target.matches?.(".party-diagnostics")) diagnosticsOpen = e.target.open;
+      else if (e.target.matches?.(".party-net")) netOpen = e.target.open;
     },
     true,
   );
@@ -515,6 +530,7 @@ export function initPartyMenu({
     else if (t.dataset.action === "log-save") downloadLog();
     else if (t.dataset.action === "log-clear") {
       log.clear();
+      recordAppVersion(log);
       toast("Log cleared");
     } else if (t.dataset.action === "copy")
       navigator.clipboard

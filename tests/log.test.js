@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { NetLog, describeCandidate, summariseStats } from "../src/party/log.js";
+import { describe, expect, it, vi } from "vitest";
+import { NetLog, describeCandidate, recordAppVersion, summariseStats, watchNetwork } from "../src/party/log.js";
 
 describe("connection log", () => {
   it("keeps entries across instances through the store", () => {
@@ -13,8 +13,8 @@ describe("connection log", () => {
 
   it("drops the oldest entries past the cap", () => {
     const log = new NetLog();
-    for (let i = 0; i < 600; i++) log.add(`e${i}`);
-    expect(log.entries).toHaveLength(500);
+    for (let i = 0; i < 3100; i++) log.add(`e${i}`);
+    expect(log.entries).toHaveLength(3000);
     expect(log.entries[0].e).toBe("e100");
   });
 
@@ -24,6 +24,39 @@ describe("connection log", () => {
     log.add("x");
     log.clear();
     expect(log.text()).toBe("");
+  });
+
+  it("batches persistent writes and records build, network and visibility changes", () => {
+    vi.useFakeTimers();
+    try {
+      const save = vi.fn();
+      const log = new NetLog({ save, saveDelayMs: 1000 });
+      const win = new EventTarget();
+      const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+      const nav = { onLine: true };
+      recordAppVersion(log);
+      watchNetwork(log, { win, page, nav });
+      nav.onLine = false;
+      win.dispatchEvent(new Event("offline"));
+      expect(save).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(save).toHaveBeenCalledOnce();
+      nav.onLine = true;
+      win.dispatchEvent(new Event("online"));
+      page.visibilityState = "hidden";
+      page.dispatchEvent(new Event("visibilitychange"));
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(log.entries.map(({ e, d }) => [e, d])).toEqual([
+        ["app.version", { version: expect.stringMatching(/^\d+\.\d+\.\d+/) }],
+        ["network.change", { online: true }],
+        ["page.visibility", { state: "visible" }],
+        ["network.change", { online: false }],
+        ["network.change", { online: true }],
+        ["page.visibility", { state: "hidden" }],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

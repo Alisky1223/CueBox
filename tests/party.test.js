@@ -10,6 +10,7 @@ import {
   readChat,
 } from "../src/party/chat.js";
 import { makeCode, parseCode } from "../src/party/code.js";
+import { NetLog } from "../src/party/log.js";
 import { HEARTBEAT_MS, SyncSession } from "../src/party/sync.js";
 
 describe("party codes", () => {
@@ -472,9 +473,10 @@ describe("partner connection health", () => {
     const onPeerHealth = vi.fn();
     const media = fakeMedia();
     media.ready = false;
-    const session = new SyncSession({ media, send, leader: false, onPeerHealth });
+    const log = new NetLog();
+    const session = new SyncSession({ media, send, leader: false, onPeerHealth, log });
     session.start();
-    return { session, send, onPeerHealth };
+    return { session, send, onPeerHealth, log };
   }
 
   it("reports both thresholds and continues probing every five seconds without media", () => {
@@ -512,7 +514,7 @@ describe("partner connection health", () => {
   });
 
   it("ignores malformed traffic and recovers immediately on a late partner pong", () => {
-    const { session, onPeerHealth } = monitor();
+    const { session, onPeerHealth, log } = monitor();
     vi.advanceTimersByTime(20_000);
     for (const msg of [
       { t: "unknown" },
@@ -529,6 +531,7 @@ describe("partner connection health", () => {
     expect(session.peerHealth).toBe("connected");
     expect(session.latency).toBe(0);
     expect(onPeerHealth.mock.calls).toEqual([["slow"], ["unresponsive"], ["connected"]]);
+    expect(log.entries.filter(({ e }) => e === "peer.pong").map(({ d }) => d)).toEqual([{ rttMs: 31_000 }]);
   });
 
   it("uses validated traffic from other party features and ignores it after stop", () => {
@@ -578,7 +581,7 @@ describe("chat messages", () => {
 });
 
 describe("chat delivery", () => {
-  function peer() {
+  function peer(options = {}) {
     const wire = [];
     const receive = vi.fn();
     const updateStatus = vi.fn();
@@ -586,7 +589,7 @@ describe("chat delivery", () => {
       wire.push(msg);
       return true;
     });
-    const chat = new ChatDelivery({ send, receive, updateStatus });
+    const chat = new ChatDelivery({ send, receive, updateStatus, ...options });
     return { chat, wire, send, receive, updateStatus };
   }
 
@@ -637,6 +640,27 @@ describe("chat delivery", () => {
     a.chat.sendText(chatMessage("pending", "A"));
     a.chat.receive({ t: "chat-ack", seq: 1, from: b.chat.id, to: b.chat.id });
     expect(a.updateStatus).not.toHaveBeenCalled();
+  });
+
+  it("measures delivery across a reconnect separately from the last send without logging text", () => {
+    let time = 0;
+    const log = new NetLog({}, () => time);
+    const a = peer({ log, now: () => time });
+    const b = peer();
+    a.chat.connect(b.chat.id);
+    b.chat.connect(a.chat.id);
+    a.chat.sendText(chatMessage("private test text", "Somebody"));
+    a.chat.disconnect();
+    time = 6000;
+    a.chat.connect(b.chat.id);
+    b.chat.receive(a.wire.at(-1));
+    time = 6100;
+    a.chat.receive(b.wire[0]);
+    a.chat.receive(b.wire[0]);
+    expect(log.entries).toEqual([
+      { t: 6100, e: "chat.ack", d: { seq: 1, deliveryMs: 6100, sinceSendMs: 100, attempts: 2 } },
+    ]);
+    expect(log.text()).not.toMatch(/private test text|Somebody/);
   });
 
   it("reports unconfirmed delivery for older clients and bounds the offline queue", () => {

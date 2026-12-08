@@ -1,4 +1,5 @@
 import { parseVideoUrl } from "../player/remote-file.js";
+import { noLog } from "./log.js";
 
 // Beyond these drifts a player jumps to its partner's time. Heartbeats tolerate more, since every jump stutters;
 // a partner's own action is already a jump, so it's matched closely.
@@ -70,6 +71,7 @@ export class SyncSession {
    * @param {(url: string, shared: object) => void} [options.onVideoLink] opens a video shared by the partner
    * @param {(status: "waiting"|"buffering"|"playing"|"blocked"|"failed", reason?: string) => void} [options.onSharedVideo] reports shared link playback
    * @param {(health: "connected"|"slow"|"unresponsive") => void} [options.onPeerHealth] called when partner activity changes
+   * @param {{ add: (event: string, data: object) => void }} [options.log]
    * @param {() => number} [options.now] clock in ms
    */
   constructor({
@@ -82,6 +84,7 @@ export class SyncSession {
     onVideoLink = () => {},
     onSharedVideo = () => {},
     onPeerHealth = () => {},
+    log = noLog,
     now = () => Date.now(),
   }) {
     this.media = media;
@@ -94,6 +97,7 @@ export class SyncSession {
     this.onVideoLink = onVideoLink;
     this.onSharedVideo = onSharedVideo;
     this.onPeerHealth = onPeerHealth;
+    this.log = log;
     this.now = now;
     this.latency = 0;
     this.remoteDuration = null;
@@ -144,6 +148,7 @@ export class SyncSession {
     }
     if (this.peerHealth === health) return;
     this.peerHealth = health;
+    this.log.add("peer.health", { state: health, idleMs: Math.round(idle) });
     if (health === "unresponsive") this.failSharedVideo("Your partner stopped responding.");
     this.onPeerHealth(health);
   }
@@ -490,6 +495,7 @@ export class SyncSession {
         const elapsed = this.now() - msg.sent;
         if (elapsed < 0) return;
         this.recordPeerActivity();
+        this.log.add("peer.pong", { rttMs: Math.round(elapsed) });
         if (elapsed > 30000) return;
         const oneWay = elapsed / 2;
         this.latency = this.latency ? this.latency * 0.7 + oneWay * 0.3 : oneWay;
