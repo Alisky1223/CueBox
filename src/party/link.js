@@ -4,6 +4,7 @@ import { isVoicePacket, VOICE_PACKET_BYTES } from "./voice-packet.js";
 
 const JOIN_TIMEOUT_MS = 30000;
 const PING_MS = 10000;
+const DEAD_TIMEOUT_MS = 60000;
 const LEFT = 4000;
 const LOCAL_RELAY_URL = "ws://127.0.0.1:8787/ws";
 const RELAY_URL =
@@ -88,7 +89,11 @@ export class PartyLink {
     return new Promise((resolve, reject) => {
       let joined = false;
       let pinger;
-      let awaitingPong = false;
+      let lastReceivedAt;
+      let lastTickAt;
+      const received = () => {
+        lastReceivedAt = performance.now();
+      };
       const stop = (type, code) => {
         clearTimeout(timeout);
         clearInterval(pinger);
@@ -114,11 +119,14 @@ export class PartyLink {
       socket.addEventListener("message", ({ data }) => {
         if (this.socket !== socket) return;
         if (typeof data !== "string") {
-          if (this.relayVoiceReady && isVoicePacket(data)) this.handlers.onVoice?.(data);
+          if (this.relayVoiceReady && isVoicePacket(data)) {
+            received();
+            this.handlers.onVoice?.(data);
+          }
           return;
         }
         if (data === "pong") {
-          awaitingPong = false;
+          received();
           return;
         }
         let event;
@@ -136,10 +144,21 @@ export class PartyLink {
           this.peerVoiceRelay = event.peerVoiceRelay === true;
           clearTimeout(timeout);
           this.log.add("relay.joined", { player: event.player });
+          received();
+          lastTickAt = Date.now();
           pinger = setInterval(() => {
-            if (awaitingPong) return stop(networkError, 4002);
-            awaitingPong = true;
-            socket.send("ping");
+            if (socket.readyState !== WebSocket.OPEN) return;
+            const tickAt = Date.now();
+            // Wall time also catches system sleep on clocks that pause performance.now().
+            const suspended = tickAt - lastTickAt > 2 * PING_MS;
+            lastTickAt = tickAt;
+            if (suspended) received();
+            if (performance.now() - lastReceivedAt >= DEAD_TIMEOUT_MS) return stop(networkError, 4002);
+            try {
+              socket.send("ping");
+            } catch {
+              stop(networkError, 4002);
+            }
           }, PING_MS);
           resolve();
           if (event.peer === true) this.setPeer(true);
@@ -147,12 +166,15 @@ export class PartyLink {
         }
 
         if (event?.type === "peer-joined") {
+          received();
           this.peerVoiceRelay = event.peerVoiceRelay === true;
           this.setPeer(true);
         } else if (event?.type === "peer-left") {
+          received();
           this.peerVoiceRelay = false;
           this.setPeer(false, event.left === true);
         } else if (event?.type === "app-data" && this.connected && typeof event.payload?.t === "string") {
+          received();
           this.handlers.onMessage(event.payload);
         }
       });
@@ -167,8 +189,13 @@ export class PartyLink {
   }
 
   send(msg) {
-    if (!this.connected) return;
-    this.socket.send(JSON.stringify({ type: "app-data", payload: msg }));
+    if (!this.connected || (msg.t === "tick" && this.socket.bufferedAmount > 0)) return false;
+    try {
+      this.socket.send(JSON.stringify({ type: "app-data", payload: msg }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   get relayVoiceReady() {
