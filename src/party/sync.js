@@ -14,6 +14,7 @@ const PEER_UNRESPONSIVE_MS = 30000;
 const SETTLE_MS = 2000;
 const DURATION_TOLERANCE = 2;
 const MAX_LINK_LENGTH = 8192;
+const SHARED_START_TIMEOUT_MS = 15000;
 
 function sharedVideoUrl(input) {
   if (typeof input !== "string" || input.length > MAX_LINK_LENGTH) return null;
@@ -47,7 +48,7 @@ function validLinkVersion(version) {
  * @property {number} duration
  * @property {boolean} playing
  * @property {number} rate
- * @property {() => void} play
+ * @property {() => Promise<void>|void} play
  * @property {() => void} pause
  * @property {(time: number) => void} seek
  * @property {(rate: number) => void} setRate
@@ -66,7 +67,8 @@ export class SyncSession {
    * @param {string} [options.chatId] chat identity for the current room
    * @param {number|null} [options.resumeAt] time of the latest local playback change during the outage
    * @param {(local: number, remote: number) => void} [options.onMismatch] called when the two videos' lengths differ
-   * @param {(url: string) => void} [options.onVideoLink] opens a video shared by the partner
+   * @param {(url: string, shared: object) => void} [options.onVideoLink] opens a video shared by the partner
+   * @param {(status: "waiting"|"buffering"|"playing"|"blocked"|"failed", reason?: string) => void} [options.onSharedVideo] reports shared link playback
    * @param {(health: "connected"|"slow"|"unresponsive") => void} [options.onPeerHealth] called when partner activity changes
    * @param {() => number} [options.now] clock in ms
    */
@@ -78,6 +80,7 @@ export class SyncSession {
     resumeAt = null,
     onMismatch = () => {},
     onVideoLink = () => {},
+    onSharedVideo = () => {},
     onPeerHealth = () => {},
     now = () => Date.now(),
   }) {
@@ -89,13 +92,15 @@ export class SyncSession {
     this.resumeFromGuest = false;
     this.onMismatch = onMismatch;
     this.onVideoLink = onVideoLink;
+    this.onSharedVideo = onSharedVideo;
     this.onPeerHealth = onPeerHealth;
     this.now = now;
     this.latency = 0;
     this.remoteDuration = null;
     this.remoteCanShareVideo = null;
     this.linkVersion = 0;
-    this.loadingSharedVideo = false;
+    this.sharedVideo = null;
+    this.remoteGuardsSharedVideo = null;
     this.warned = null;
     this.expected = null;
     this.applying = false;
@@ -120,6 +125,7 @@ export class SyncSession {
     this.timers = [];
     clearTimeout(this.peerHealthTimer);
     this.lastPeerActivity = null;
+    this.failSharedVideo("The connection to your partner was lost.", false);
   }
 
   recordPeerActivity() {
@@ -138,17 +144,17 @@ export class SyncSession {
     }
     if (this.peerHealth === health) return;
     this.peerHealth = health;
+    if (health === "unresponsive") this.failSharedVideo("Your partner stopped responding.");
     this.onPeerHealth(health);
   }
 
   get ready() {
-    return !this.loadingSharedVideo && this.media.ready && this.remoteDuration !== null;
+    return (!this.sharedVideo || this.sharedVideo.active) && this.media.ready && this.remoteDuration !== null;
   }
 
   /** Call when a new video has loaded its metadata. */
   mediaLoaded() {
-    if (!this.media.ready) return;
-    this.loadingSharedVideo = false;
+    if (!this.media.ready || (this.sharedVideo && !this.sharedVideo.localReady)) return;
     this.expected = null;
     this.send(this.hello());
     this.checkDuration();
@@ -161,21 +167,238 @@ export class SyncSession {
   }
 
   shareVideoLink(input) {
-    const url = this.remoteCanShareVideo !== false && sharedVideoUrl(input);
+    const url = sharedVideoUrl(input);
     if (!url) return;
     // Host versions are odd and guest versions are even. The host wins simultaneous selections.
     const linkVersion = 2 * (Math.floor(this.linkVersion / 2) + 1) + Number(this.leader);
-    this.beginSharedVideo(linkVersion);
-    this.send({ t: "video-link", url, linkVersion });
+    const shared = this.beginSharedVideo(url, linkVersion, true);
+    if (this.remoteGuardsSharedVideo === false || this.remoteCanShareVideo === false) {
+      this.failSharedVideo("Both viewers need the updated CueBox to play a link together.");
+    } else if (this.remoteGuardsSharedVideo) {
+      this.announceSharedVideo();
+    }
+    return shared;
   }
 
-  beginSharedVideo(linkVersion) {
+  announceSharedVideo() {
+    const shared = this.sharedVideo;
+    if (shared.failed || shared.announced) return;
+    if (this.send({ t: "video-link", url: shared.url, linkVersion: this.linkVersion, waitForPeer: true }) === false) {
+      return this.failSharedVideo("The link could not be sent to your partner.", false);
+    }
+    shared.announced = true;
+    if (shared.localReady) this.announceSharedReadiness();
+  }
+
+  beginSharedVideo(url, linkVersion, opener) {
+    clearTimeout(this.sharedVideo?.starting?.timer);
     this.linkVersion = linkVersion;
-    this.loadingSharedVideo = true;
+    const shared = (this.sharedVideo = {
+      url,
+      opener,
+      announced: !opener,
+      round: 0,
+      localReady: false,
+      remoteReady: false,
+      localStarted: false,
+      remoteStarted: false,
+      localBlocked: false,
+      remoteBlocked: false,
+      active: false,
+      failed: false,
+      starting: null,
+    });
     this.remoteDuration = null;
     this.expected = null;
     this.lastLocal = -Infinity;
     this.resumeFromGuest = false;
+    if (this.media.playing) this.media.pause();
+    this.onSharedVideo("waiting");
+    return shared;
+  }
+
+  sharedMediaReady(shared) {
+    if (shared !== this.sharedVideo || !shared || shared.failed || shared.localReady || !this.media.ready) return;
+    shared.localReady = true;
+    if (shared.announced) this.announceSharedReadiness();
+  }
+
+  announceSharedReadiness() {
+    this.mediaLoaded();
+    if (this.sendSharedStatus("ready") === false) {
+      return this.failSharedVideo("Readiness could not be confirmed with your partner.", false);
+    }
+    this.tryStartSharedVideo();
+  }
+
+  sharedMediaWaiting(shared) {
+    if (!shared || shared !== this.sharedVideo || shared.failed || !shared.localReady || !this.media.playing) return;
+    shared.localReady = false;
+    // Both viewers confirm readiness again after buffering. Earlier confirmations cannot restart this round.
+    shared.round++;
+    this.pauseSharedStart(shared);
+    if (this.sendSharedStatus("waiting") === false) {
+      this.failSharedVideo("Buffering could not be reported to your partner.", false);
+    }
+  }
+
+  sendSharedStatus(status) {
+    return this.send({ t: "video-link-status", linkVersion: this.linkVersion, round: this.sharedVideo.round, status });
+  }
+
+  failSharedVideo(reason, notify = true) {
+    const shared = this.sharedVideo;
+    if (!shared || shared.failed) return;
+    shared.failed = true;
+    shared.active = false;
+    clearTimeout(shared.starting?.timer);
+    shared.starting = null;
+    if (this.media.playing) this.media.pause();
+    if (notify && shared.announced) this.sendSharedStatus("failed");
+    this.onSharedVideo("failed", reason);
+  }
+
+  clearSharedVideo() {
+    if (!this.sharedVideo) return;
+    this.failSharedVideo("The shared link was replaced on this device.");
+    this.sharedVideo = null;
+    this.remoteDuration = null;
+  }
+
+  allowsSharedPlayback(shared) {
+    return (
+      shared &&
+      shared === this.sharedVideo &&
+      !shared.failed &&
+      (shared.active || shared.starting || shared.localStarted)
+    );
+  }
+
+  requestSharedPlay(shared) {
+    if (!shared || shared !== this.sharedVideo || shared.failed) return;
+    if (shared.active) return this.playMedia();
+    return this.tryStartSharedVideo(true);
+  }
+
+  async tryStartSharedVideo(manual = false) {
+    const shared = this.sharedVideo;
+    // The viewer receiving the link starts first. Its play promise must resolve before the opener can start.
+    if (
+      !shared ||
+      shared.failed ||
+      shared.active ||
+      shared.starting ||
+      shared.localStarted ||
+      shared.remoteBlocked ||
+      (shared.localBlocked && !manual) ||
+      !shared.localReady ||
+      !shared.remoteReady ||
+      this.remoteDuration === null ||
+      (shared.opener && !shared.remoteStarted)
+    )
+      return;
+    if (Math.abs(this.media.duration - this.remoteDuration) > DURATION_TOLERANCE) {
+      return this.failSharedVideo("The shared link loaded different videos for each viewer.");
+    }
+    const attempt = (shared.starting = {});
+    shared.localBlocked = false;
+    attempt.timer = setTimeout(() => {
+      if (shared === this.sharedVideo && shared.starting === attempt) {
+        this.failSharedVideo("Playback did not start on this device.");
+      }
+    }, SHARED_START_TIMEOUT_MS);
+    try {
+      await this.media.play();
+      if (shared !== this.sharedVideo || shared.starting !== attempt) return;
+      shared.localStarted = true;
+      if (this.sendSharedStatus("started") === false) {
+        return this.failSharedVideo("Playback could not be confirmed with your partner.", false);
+      }
+      this.finishSharedStart();
+    } catch (error) {
+      if (shared !== this.sharedVideo || shared.starting !== attempt) return;
+      if (error?.name !== "NotAllowedError") return this.failSharedVideo("This device couldn't play the shared link.");
+      shared.localBlocked = true;
+      if (this.media.playing) this.media.pause();
+      if (this.sendSharedStatus("blocked") === false) {
+        return this.failSharedVideo("Playback could not be confirmed with your partner.", false);
+      }
+      this.onSharedVideo("blocked");
+    } finally {
+      clearTimeout(attempt.timer);
+      if (shared.starting === attempt) shared.starting = null;
+    }
+  }
+
+  finishSharedStart() {
+    const shared = this.sharedVideo;
+    if (shared.active || !shared.localStarted || !shared.remoteStarted) return;
+    shared.active = true;
+    this.onSharedVideo("playing");
+    this.sendReadyState();
+  }
+
+  pauseSharedStart(shared) {
+    shared.active = shared.localStarted = shared.remoteStarted = false;
+    shared.remoteReady = shared.remoteBlocked = false;
+    clearTimeout(shared.starting?.timer);
+    shared.starting = null;
+    if (this.media.playing) this.media.pause();
+    this.onSharedVideo("buffering");
+  }
+
+  receiveSharedStatus(msg) {
+    if (
+      !["waiting", "ready", "started", "blocked", "failed"].includes(msg.status) ||
+      !Number.isSafeInteger(msg.linkVersion) ||
+      msg.linkVersion < 1 ||
+      !Number.isSafeInteger(msg.round) ||
+      msg.round < 0
+    )
+      return;
+    this.recordPeerActivity();
+    const shared = this.sharedVideo;
+    if (!shared || shared.failed || msg.linkVersion !== this.linkVersion) return;
+    if (msg.status === "failed") return this.failSharedVideo("Your partner couldn't continue the shared video.", false);
+    if (msg.status === "waiting") {
+      if (msg.round <= shared.round) return;
+      shared.round = msg.round;
+      this.pauseSharedStart(shared);
+      if (shared.localReady) this.announceSharedReadiness();
+      return;
+    }
+    if (msg.round !== shared.round) return;
+    if (msg.status === "blocked") {
+      shared.active = shared.localStarted = shared.remoteStarted = false;
+      shared.remoteBlocked = true;
+      clearTimeout(shared.starting?.timer);
+      shared.starting = null;
+      if (this.media.playing) this.media.pause();
+      this.onSharedVideo("waiting", "Waiting for your partner to press Play.");
+      return;
+    }
+    if (msg.status === "ready") {
+      shared.remoteReady = true;
+    } else {
+      if (!shared.remoteReady) return;
+      shared.remoteBlocked = false;
+      shared.remoteStarted = true;
+      this.finishSharedStart();
+    }
+    this.tryStartSharedVideo();
+  }
+
+  async playMedia() {
+    const shared = this.sharedVideo;
+    try {
+      await this.media.play();
+    } catch (error) {
+      if (shared && shared === this.sharedVideo && !shared.failed && error?.name !== "AbortError") {
+        this.failSharedVideo("This device couldn't resume the shared video.");
+      } else if (!shared && error?.name === "NotAllowedError") {
+        this.onSharedVideo("blocked");
+      }
+    }
   }
 
   /** Call on the video's play, pause, seeked and ratechange events. */
@@ -197,14 +420,20 @@ export class SyncSession {
             this.resumeFromGuest = Number.isFinite(guestAt) && (!Number.isFinite(hostAt) || guestAt > hostAt);
           }
           this.remoteCanShareVideo = msg.canShareVideo === true;
-          if (!this.remoteCanShareVideo && this.linkVersion) {
-            this.linkVersion = 0;
-            this.loadingSharedVideo = false;
-            this.send(this.hello());
+          this.remoteGuardsSharedVideo = msg.waitForPeer === true;
+          if (this.sharedVideo) {
+            if (!this.remoteGuardsSharedVideo || !this.remoteCanShareVideo) {
+              this.failSharedVideo("Both viewers need the updated CueBox to play a link together.");
+            } else if (this.sharedVideo.opener) {
+              this.announceSharedVideo();
+            }
           }
         }
         if ((msg.linkVersion ?? 0) !== this.linkVersion) return;
         this.remoteDuration = msg.duration;
+        if (this.sharedVideo && msg.duration === null && this.sharedVideo.remoteReady) {
+          this.failSharedVideo("Your partner's shared video is no longer available.");
+        }
         this.checkDuration();
         this.sendReadyState();
         break;
@@ -221,10 +450,15 @@ export class SyncSession {
         if (!url) return;
         this.recordPeerActivity();
         if (linkVersion <= this.linkVersion) return;
-        this.beginSharedVideo(linkVersion);
-        this.onVideoLink(url);
+        const shared = this.beginSharedVideo(url, linkVersion, false);
+        if (msg.waitForPeer !== true)
+          this.failSharedVideo("Both viewers need the updated CueBox to play a link together.");
+        this.onVideoLink(url, shared);
         break;
       }
+      case "video-link-status":
+        this.receiveSharedStatus(msg);
+        break;
       case "state":
         if (!validPlayback(msg)) return;
         this.recordPeerActivity();
@@ -264,11 +498,14 @@ export class SyncSession {
     }
   }
 
-  hello(duration = this.media.ready ? this.media.duration : null) {
+  hello(
+    duration = this.media.ready && (!this.sharedVideo || this.sharedVideo.localReady) ? this.media.duration : null,
+  ) {
     return {
       t: "hello",
       duration,
       canShareVideo: true,
+      waitForPeer: true,
       linkVersion: this.linkVersion,
       chatId: this.chatId,
       resumeAt: this.resumeAt,
@@ -303,7 +540,7 @@ export class SyncSession {
     try {
       if (m.rate !== rate) m.setRate(rate);
       if (Math.abs(m.time - target) > maxDrift) m.seek(target);
-      if (playing && !m.playing) m.play();
+      if (playing && !m.playing) void this.playMedia();
       else if (!playing && m.playing) m.pause();
     } finally {
       this.applying = false;

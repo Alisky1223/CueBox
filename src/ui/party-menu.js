@@ -26,6 +26,12 @@ const PEER_HEALTH_LABEL = {
   slow: "Slow connection",
   unresponsive: "Partner unresponsive",
 };
+const SHARED_VIDEO_LABEL = {
+  waiting: "Waiting for both viewers to start the shared link.",
+  buffering: "Paused while the shared video buffers.",
+  blocked: "Press Play to start the shared video.",
+  playing: "",
+};
 
 const formatCode = (code) => `${code.slice(0, 3)} ${code.slice(3)}`;
 
@@ -54,7 +60,12 @@ export function initPartyMenu({
 }) {
   const media = {
     get ready() {
-      return !isOpeningLink() && video.readyState >= HTMLMediaElement.HAVE_METADATA && Number.isFinite(video.duration);
+      return (
+        !isOpeningLink() &&
+        (!sharedSource || (sharedSource === session?.sharedVideo && !sharedSource.failed)) &&
+        video.readyState >= HTMLMediaElement.HAVE_METADATA &&
+        Number.isFinite(video.duration)
+      );
     },
     get seeking() {
       return video.seeking;
@@ -71,8 +82,7 @@ export function initPartyMenu({
     get rate() {
       return video.playbackRate;
     },
-    play: () =>
-      video.play().catch(() => toast("Your partner pressed play. Press play to join in.", { duration: 6000 })),
+    play: () => video.play(),
     pause: () => video.pause(),
     seek: (time) => (video.currentTime = time),
     setRate: (rate) => (video.playbackRate = rate),
@@ -84,6 +94,8 @@ export function initPartyMenu({
   let reconnectAttempt;
   let paired = false;
   let resumeAt = null;
+  let sharedSource = null;
+  let sharedStatus = "";
   const relays = readRelays(load(RELAYS_KEY, null), load(ICE_KEY, null));
   const ice = () => activeRelay(relays);
   const saveRelays = () => save(RELAYS_KEY, relays);
@@ -115,6 +127,18 @@ export function initPartyMenu({
           resumeAt,
           send: (msg) => link.send(msg),
           onVideoLink,
+          onSharedVideo(status, reason) {
+            if (status === "blocked" && !session?.sharedVideo) {
+              toast("Your partner pressed play. Press Play to join in.", { duration: 6000 });
+              return;
+            }
+            sharedStatus =
+              status === "failed" ? `${reason} Open the link again to retry.` : (reason ?? SHARED_VIDEO_LABEL[status]);
+            if (status === "waiting" || status === "blocked" || status === "failed") {
+              toast(sharedStatus, { type: status === "failed" ? "error" : "info", duration: 6000 });
+            }
+            render();
+          },
           onPeerHealth: updatePeerHealth,
           onMismatch: (local, remote) =>
             toast(
@@ -223,10 +247,36 @@ export function initPartyMenu({
 
   for (const ev of ["play", "pause", "seeked", "ratechange"]) {
     video.addEventListener(ev, () => {
+      if (ev === "play" && (sharedSource || session?.sharedVideo) && !session?.allowsSharedPlayback(sharedSource)) {
+        video.pause();
+        return;
+      }
+      if (
+        ev === "pause" &&
+        sharedSource &&
+        sharedSource === session?.sharedVideo &&
+        !sharedSource.active &&
+        !sharedSource.failed &&
+        !sharedSource.localBlocked &&
+        (sharedSource.starting || sharedSource.localStarted)
+      ) {
+        session.failSharedVideo("Shared playback was stopped before both viewers started.");
+      }
       if (paired && !link.connected && media.ready) resumeAt = Date.now();
       session?.localChange();
     });
   }
+  video.addEventListener("canplay", () => {
+    if (sharedSource && video.src === sharedSource.url) session?.sharedMediaReady(sharedSource);
+  });
+  video.addEventListener("error", () => {
+    if (sharedSource && sharedSource === session?.sharedVideo && video.error) {
+      session.failSharedVideo("This device couldn't load the shared link.");
+    }
+  });
+  video.addEventListener("waiting", () => {
+    if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) session?.sharedMediaWaiting(sharedSource);
+  });
   video.addEventListener("loadedmetadata", () => {
     if (!session) return;
     session.mediaLoaded();
@@ -313,6 +363,7 @@ export function initPartyMenu({
   }
 
   function connectedMessage() {
+    if (sharedStatus) return escapeHtml(sharedStatus);
     if (!media.ready) return "Open your copy of the video.";
     if (!session?.ready) return "Waiting for your partner to open a video.";
     return "Play, pause and seeking are shared. Chat with the chat button, talk with the mic button.";
@@ -493,7 +544,21 @@ export function initPartyMenu({
   render();
 
   return {
-    shareVideoLink: (url) => session?.shareVideoLink(url),
+    shareVideoLink(url) {
+      if (session) return session.shareVideoLink(url) ?? null;
+      return paired ? null : undefined;
+    },
+    setVideoSource(shared) {
+      sharedSource = shared;
+      if (!shared) {
+        session?.clearSharedVideo();
+        sharedStatus = "";
+      }
+    },
+    playVideo() {
+      if (sharedSource || session?.sharedVideo) return session?.requestSharedPlay(sharedSource);
+      return video.play().catch(() => {});
+    },
     showPlayer() {
       if (!onStartScreen) return;
       onStartScreen = false;

@@ -269,7 +269,7 @@ describe("SyncSession", () => {
     expect(p.onMismatch).toHaveBeenCalledWith(90, 100);
   });
 
-  it("opens a guest's video link on the host and ignores old playback messages while it loads", () => {
+  it("waits for the host to start a guest's shared link and ignores old playback messages while loading", async () => {
     const p = pair();
     p.host.start();
     p.guest.start();
@@ -278,17 +278,28 @@ describe("SyncSession", () => {
     const url = "https://example.com/movie.mp4";
     p.guest.shareVideoLink(url);
     p.flush();
-    expect(p.hostLink).toHaveBeenCalledExactlyOnceWith(url);
+    expect(p.hostLink).toHaveBeenCalledExactlyOnceWith(url, p.host.sharedVideo);
     expect(p.guestLink).not.toHaveBeenCalled();
     p.host.receive({ t: "hello", duration: 10, canShareVideo: true, linkVersion: 0 });
     p.host.receive({ t: "state", time: 80, rate: 1, playing: true, linkVersion: 0 });
     expect(p.hostMedia.time).toBe(0);
     expect(p.host.ready).toBe(false);
-    p.hostMedia.time = 20;
-    p.host.mediaLoaded();
-    p.guest.mediaLoaded();
+    p.guest.sharedMediaReady(p.guest.sharedVideo);
     p.flush();
-    expect(p.guestMedia.time).toBe(20);
+    expect(p.guestMedia.playing).toBe(false);
+    expect(p.hostMedia.playing).toBe(false);
+
+    p.host.sharedMediaReady(p.host.sharedVideo);
+    p.flush();
+    expect(p.hostMedia.playing).toBe(true);
+    expect(p.guestMedia.playing).toBe(false);
+    await Promise.resolve();
+    p.flush();
+    expect(p.guestMedia.playing).toBe(true);
+    await Promise.resolve();
+    p.flush();
+    expect(p.host.ready).toBe(true);
+    expect(p.guest.ready).toBe(true);
   });
 
   it("uses the host's link when both viewers submit at the same time", () => {
@@ -299,28 +310,30 @@ describe("SyncSession", () => {
     p.host.shareVideoLink("https://example.com/host.mp4");
     p.guest.shareVideoLink("https://example.com/guest.mp4");
     p.flush();
-    expect(p.guestLink).toHaveBeenCalledExactlyOnceWith("https://example.com/host.mp4");
+    expect(p.guestLink).toHaveBeenCalledExactlyOnceWith("https://example.com/host.mp4", p.guest.sharedVideo);
     expect(p.hostLink).not.toHaveBeenCalled();
   });
 
-  it("shares a link even before the partner's first hello arrives", () => {
+  it("queues a link selected before the partner confirms support", () => {
     const p = pair();
     p.host.start();
     p.guest.start();
     p.host.shareVideoLink("https://example.com/movie.mp4");
+    expect(p.queue.some(([, msg]) => msg.t === "video-link")).toBe(false);
     p.flush();
-    expect(p.guestLink).toHaveBeenCalledExactlyOnceWith("https://example.com/movie.mp4");
+    expect(p.guestLink).toHaveBeenCalledExactlyOnceWith("https://example.com/movie.mp4", p.guest.sharedVideo);
   });
 
-  it("keeps playback sync with an older partner when their first hello arrives late", () => {
+  it("keeps a shared link paused when an older partner cannot confirm readiness", () => {
     const media = fakeMedia();
     const host = new SyncSession({ media, leader: true, send: vi.fn() });
     host.shareVideoLink("https://example.com/movie.mp4");
     expect(host.ready).toBe(false);
     host.receive({ t: "hello", duration: 100 });
     host.receive({ t: "state", time: 25, rate: 1, playing: false });
-    expect(host.ready).toBe(true);
-    expect(media.time).toBe(25);
+    expect(host.ready).toBe(false);
+    expect(host.sharedVideo.failed).toBe(true);
+    expect(media.time).toBe(0);
   });
 
   it("ignores unsupported links without interrupting existing playback sync", () => {
@@ -342,6 +355,108 @@ describe("SyncSession", () => {
     p.guest.start();
     p.flush();
     expect(p.onMismatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("shared link playback", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const url = "https://example.com/movie.mp4";
+
+  function share() {
+    const p = pair();
+    p.host.start();
+    p.guest.start();
+    p.flush();
+    p.host.shareVideoLink(url);
+    p.flush();
+    return p;
+  }
+
+  async function startBoth(p) {
+    p.host.sharedMediaReady(p.host.sharedVideo);
+    p.guest.sharedMediaReady(p.guest.sharedVideo);
+    p.flush();
+    await Promise.resolve();
+    p.flush();
+    await Promise.resolve();
+    p.flush();
+  }
+
+  it("pauses both viewers when either player reports a failure during playback", async () => {
+    const p = share();
+    await startBoth(p);
+    expect(p.hostMedia.playing && p.guestMedia.playing).toBe(true);
+    p.guest.failSharedVideo("Decode error.");
+    p.flush();
+    expect(p.hostMedia.playing || p.guestMedia.playing).toBe(false);
+    expect(p.host.sharedVideo.failed && p.guest.sharedVideo.failed).toBe(true);
+    p.host.requestSharedPlay(p.host.sharedVideo);
+    p.host.receive({ t: "state", playing: true, time: 0, rate: 1, linkVersion: p.host.linkVersion });
+    expect(p.hostMedia.playing).toBe(false);
+  });
+
+  it("keeps the opener paused on a load failure and ignores a replaced link's readiness", () => {
+    const p = share();
+    const old = p.guest.sharedVideo;
+    p.guest.failSharedVideo("Load error.");
+    p.flush();
+    expect(p.host.sharedVideo.failed).toBe(true);
+    p.host.shareVideoLink("https://example.com/next.mp4");
+    p.flush();
+    p.guest.sharedMediaReady(old);
+    expect(p.guest.sharedVideo.localReady).toBe(false);
+    p.host.receive({ t: "video-link-status", status: "started", linkVersion: 3, round: 0 });
+    expect(p.host.sharedVideo.remoteStarted).toBe(false);
+    expect(p.hostMedia.playing).toBe(false);
+  });
+
+  it("keeps both paused when the opener is blocked and allows a manual Play retry", async () => {
+    const p = share();
+    vi.spyOn(p.hostMedia, "play").mockRejectedValueOnce(new DOMException("Gesture required", "NotAllowedError"));
+    await startBoth(p);
+    expect(p.host.sharedVideo.localBlocked).toBe(true);
+    expect(p.hostMedia.playing || p.guestMedia.playing).toBe(false);
+    await p.host.requestSharedPlay(p.host.sharedVideo);
+    p.flush();
+    await Promise.resolve();
+    p.flush();
+    expect(p.hostMedia.playing && p.guestMedia.playing).toBe(true);
+  });
+
+  it("pauses both during buffering and waits for a new playback confirmation before resuming", async () => {
+    const p = share();
+    await startBoth(p);
+    p.guest.sharedMediaWaiting(p.guest.sharedVideo);
+    p.flush();
+    expect(p.hostMedia.playing || p.guestMedia.playing).toBe(false);
+    p.host.receive({
+      t: "video-link-status",
+      status: "started",
+      linkVersion: p.host.linkVersion,
+      round: 0,
+    });
+    expect(p.host.sharedVideo.remoteStarted).toBe(false);
+    p.guest.sharedMediaReady(p.guest.sharedVideo);
+    p.flush();
+    expect(p.guestMedia.playing).toBe(true);
+    expect(p.hostMedia.playing).toBe(false);
+    await Promise.resolve();
+    p.flush();
+    await Promise.resolve();
+    p.flush();
+    expect(p.hostMedia.playing && p.guestMedia.playing).toBe(true);
+  });
+
+  it("stops a shared video when the partner goes silent while the sync session keeps probing", async () => {
+    const p = share();
+    await startBoth(p);
+    // Drop all partner traffic before the local timers fire.
+    p.advance(30_000);
+    expect(p.host.sharedVideo.failed).toBe(true);
+    expect(p.hostMedia.playing).toBe(false);
+    expect(p.host.timers).toHaveLength(2);
   });
 });
 
