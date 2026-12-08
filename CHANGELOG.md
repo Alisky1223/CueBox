@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-08
+
+### Fixed
+
+- **Watch together connections** tolerate delayed replies and probe again after device sleep. If the connection drops, CueBox keeps trying to rejoin with the same room code.
+- **Watch together text chat** queues messages during interruptions, retries them when the same partner reconnects, and displays delivery status. Retries appear only once for the recipient. The queue lives in memory for the current session.
+- **Watch together playback** restores the latest play, pause, and seek state after reconnecting.
+
 ## [0.9.0] - 2026-11-27
 
 ### Added

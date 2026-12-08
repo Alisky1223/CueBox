@@ -26,3 +26,99 @@ export function readChat(msg) {
   }
   return null;
 }
+
+export const MAX_PENDING_CHAT = 100;
+const validChatId = (id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id);
+const makeChatId = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+/** Keeps text tied to the same partner across reconnects. Acks refer to the current sender's sequence. */
+export class ChatDelivery {
+  constructor({ send, receive, updateStatus }) {
+    this.send = send;
+    this.show = receive;
+    this.updateStatus = updateStatus;
+    this.pending = new Map();
+    this.reset();
+  }
+
+  reset() {
+    this.id = makeChatId();
+    this.nextMessage = 0;
+    this.partner = undefined;
+    this.lastReceived = 0;
+    this.disconnect();
+    this.pending.clear();
+  }
+
+  disconnect() {
+    this.ready = false;
+  }
+
+  forgetPartner() {
+    for (const id of this.pending.keys()) this.updateStatus(id, "Not delivered");
+    this.pending.clear();
+    this.partner = undefined;
+    this.lastReceived = 0;
+  }
+
+  connect(id) {
+    if (this.ready) return;
+    const partner = validChatId(id) ? id : null;
+    if (!partner || (this.partner !== undefined && this.partner !== partner)) this.forgetPartner();
+    this.partner = partner;
+    this.ready = true;
+    if (!partner) return;
+    for (const pending of this.pending.values()) pending.sent = false;
+    this.flush();
+  }
+
+  sendText(msg) {
+    if (this.ready && this.partner === null) {
+      return this.send(msg) ? { status: "Unconfirmed" } : null;
+    }
+    if (this.pending.size >= MAX_PENDING_CHAT) return null;
+    const seq = ++this.nextMessage;
+    this.pending.set(seq, { msg, sent: false });
+    if (this.ready) this.flush();
+    return { id: seq, status: "Pending" };
+  }
+
+  flush() {
+    // Send in order so the receiver can track a single high-water mark.
+    for (const [seq, pending] of this.pending) {
+      if (pending.sent) continue;
+      if (!this.send({ ...pending.msg, seq, from: this.id, to: this.partner })) break;
+      pending.sent = true;
+    }
+  }
+
+  receive(msg) {
+    const incoming = readChat(msg);
+    if (msg.t !== "chat-ack" && !incoming) return false;
+    if (msg.t === "react" || (msg.t === "chat" && msg.seq === undefined)) {
+      this.show(incoming);
+      return true;
+    }
+    const { seq } = msg;
+    if (
+      !this.ready ||
+      !this.partner ||
+      msg.from !== this.partner ||
+      msg.to !== this.id ||
+      !Number.isSafeInteger(seq) ||
+      seq < 1
+    )
+      return true;
+    if (msg.t === "chat-ack") {
+      if (this.pending.delete(seq)) this.updateStatus(seq, "Delivered");
+      return true;
+    }
+    if (seq > this.lastReceived) {
+      this.show(incoming);
+      this.lastReceived = seq;
+    }
+    this.send({ t: "chat-ack", seq, from: this.id, to: this.partner });
+    return true;
+  }
+}
