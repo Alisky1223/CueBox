@@ -7,6 +7,8 @@ const ACTION_DRIFT = 0.15;
 const PAUSED_DRIFT = 0.05;
 export const HEARTBEAT_MS = 2000;
 const PING_MS = 5000;
+const PEER_SLOW_MS = 15000;
+const PEER_UNRESPONSIVE_MS = 30000;
 // Local events this soon after applying a remote state are taken as its echo, and heartbeats this soon
 // after a local action are stale.
 const SETTLE_MS = 2000;
@@ -19,6 +21,22 @@ function sharedVideoUrl(input) {
   if (!url || url.length > MAX_LINK_LENGTH) return null;
   const { username, password } = new URL(url);
   return username || password ? null : url;
+}
+
+function validPlayback({ playing, time, rate, linkVersion }) {
+  return (
+    typeof playing === "boolean" &&
+    Number.isFinite(time) &&
+    time >= 0 &&
+    Number.isFinite(rate) &&
+    rate >= 0.5 &&
+    rate <= 2 &&
+    validLinkVersion(linkVersion)
+  );
+}
+
+function validLinkVersion(version) {
+  return version == null || (Number.isSafeInteger(version) && version >= 0);
 }
 
 /**
@@ -49,6 +67,7 @@ export class SyncSession {
    * @param {number|null} [options.resumeAt] time of the latest local playback change during the outage
    * @param {(local: number, remote: number) => void} [options.onMismatch] called when the two videos' lengths differ
    * @param {(url: string) => void} [options.onVideoLink] opens a video shared by the partner
+   * @param {(health: "connected"|"slow"|"unresponsive") => void} [options.onPeerHealth] called when partner activity changes
    * @param {() => number} [options.now] clock in ms
    */
   constructor({
@@ -59,6 +78,7 @@ export class SyncSession {
     resumeAt = null,
     onMismatch = () => {},
     onVideoLink = () => {},
+    onPeerHealth = () => {},
     now = () => Date.now(),
   }) {
     this.media = media;
@@ -69,6 +89,7 @@ export class SyncSession {
     this.resumeFromGuest = false;
     this.onMismatch = onMismatch;
     this.onVideoLink = onVideoLink;
+    this.onPeerHealth = onPeerHealth;
     this.now = now;
     this.latency = 0;
     this.remoteDuration = null;
@@ -80,9 +101,15 @@ export class SyncSession {
     this.applying = false;
     this.lastLocal = -Infinity;
     this.timers = [];
+    this.lastPeerActivity = null;
+    this.peerHealth = "connected";
   }
 
   start() {
+    if (this.lastPeerActivity !== null) return;
+    this.lastPeerActivity = this.now();
+    this.peerHealth = "connected";
+    this.checkPeerHealth();
     this.send(this.hello());
     this.ping();
     this.timers = [setInterval(() => this.heartbeat(), HEARTBEAT_MS), setInterval(() => this.ping(), PING_MS)];
@@ -91,6 +118,27 @@ export class SyncSession {
   stop() {
     this.timers.forEach(clearInterval);
     this.timers = [];
+    clearTimeout(this.peerHealthTimer);
+    this.lastPeerActivity = null;
+  }
+
+  recordPeerActivity() {
+    if (this.lastPeerActivity === null) return;
+    this.lastPeerActivity = this.now();
+    if (this.peerHealth !== "connected") this.checkPeerHealth();
+  }
+
+  checkPeerHealth() {
+    clearTimeout(this.peerHealthTimer);
+    const idle = Math.max(0, this.now() - this.lastPeerActivity);
+    const health = idle >= PEER_UNRESPONSIVE_MS ? "unresponsive" : idle >= PEER_SLOW_MS ? "slow" : "connected";
+    if (health !== "unresponsive") {
+      const deadline = health === "slow" ? PEER_UNRESPONSIVE_MS : PEER_SLOW_MS;
+      this.peerHealthTimer = setTimeout(() => this.checkPeerHealth(), deadline - idle);
+    }
+    if (this.peerHealth === health) return;
+    this.peerHealth = health;
+    this.onPeerHealth(health);
   }
 
   get ready() {
@@ -141,6 +189,7 @@ export class SyncSession {
     switch (msg?.t) {
       case "hello":
         if (msg.duration !== null && (!Number.isFinite(msg.duration) || msg.duration < 0)) return;
+        if (validLinkVersion(msg.linkVersion)) this.recordPeerActivity();
         if (this.remoteCanShareVideo === null) {
           if (Object.hasOwn(msg, "resumeAt")) {
             const guestAt = this.leader ? msg.resumeAt : this.resumeAt;
@@ -163,18 +212,22 @@ export class SyncSession {
         const { linkVersion } = msg;
         if (
           !Number.isSafeInteger(linkVersion) ||
-          linkVersion <= this.linkVersion ||
+          linkVersion < 1 ||
           linkVersion >= Number.MAX_SAFE_INTEGER - 2 ||
           linkVersion % 2 === Number(this.leader)
         )
           return;
         const url = sharedVideoUrl(msg.url);
         if (!url) return;
+        this.recordPeerActivity();
+        if (linkVersion <= this.linkVersion) return;
         this.beginSharedVideo(linkVersion);
         this.onVideoLink(url);
         break;
       }
       case "state":
+        if (!validPlayback(msg)) return;
+        this.recordPeerActivity();
         if (
           (msg.linkVersion ?? 0) === this.linkVersion &&
           this.apply(msg, msg.playing ? ACTION_DRIFT : PAUSED_DRIFT) &&
@@ -184,6 +237,8 @@ export class SyncSession {
         }
         break;
       case "tick":
+        if (!validPlayback(msg)) return;
+        this.recordPeerActivity();
         if (
           (msg.linkVersion ?? 0) === this.linkVersion &&
           this.now() - this.lastLocal > SETTLE_MS &&
@@ -193,11 +248,15 @@ export class SyncSession {
         break;
       case "ping":
         if (!Number.isFinite(msg.sent)) return;
+        this.recordPeerActivity();
         this.send({ t: "pong", sent: msg.sent });
         break;
       case "pong": {
+        if (!Number.isFinite(msg.sent)) return;
         const elapsed = this.now() - msg.sent;
-        if (!Number.isFinite(msg.sent) || elapsed < 0 || elapsed > 30000) return;
+        if (elapsed < 0) return;
+        this.recordPeerActivity();
+        if (elapsed > 30000) return;
         const oneWay = elapsed / 2;
         this.latency = this.latency ? this.latency * 0.7 + oneWay * 0.3 : oneWay;
         break;
@@ -238,15 +297,6 @@ export class SyncSession {
   apply({ playing, time, rate }, maxDrift) {
     const m = this.media;
     if (!this.ready) return;
-    if (
-      typeof playing !== "boolean" ||
-      !Number.isFinite(time) ||
-      time < 0 ||
-      !Number.isFinite(rate) ||
-      rate < 0.5 ||
-      rate > 2
-    )
-      return;
     const target = Math.min(time + (playing ? (this.latency / 1000) * rate : 0), m.duration);
     this.expected = { playing, time: target, rate, at: this.now() };
     this.applying = true;

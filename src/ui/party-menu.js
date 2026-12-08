@@ -21,8 +21,21 @@ const SLOW_MS = 8000;
 const REJOIN_GAP_MS = 2000;
 const MAX_REJOIN_GAP_MS = 30000;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const PEER_HEALTH_LABEL = {
+  connected: "Connected",
+  slow: "Slow connection",
+  unresponsive: "Partner unresponsive",
+};
 
 const formatCode = (code) => `${code.slice(0, 3)} ${code.slice(3)}`;
+
+function validVoiceSignal(msg) {
+  if (msg.t === "rtc-request") return true;
+  if (typeof msg.id !== "string") return false;
+  if (msg.t === "rtc-offer" || msg.t === "rtc-answer") return typeof msg.sdp === "string";
+  if (msg.t === "rtc-ice") return typeof msg.candidate?.candidate === "string";
+  return msg.t === "rtc-stop";
+}
 
 export function initPartyMenu({
   button,
@@ -102,6 +115,7 @@ export function initPartyMenu({
           resumeAt,
           send: (msg) => link.send(msg),
           onVideoLink,
+          onPeerHealth: updatePeerHealth,
           onMismatch: (local, remote) =>
             toast(
               `Your videos have different lengths (${formatTime(local)} here, ${formatTime(remote)} for your partner). Make sure you both opened the same version.`,
@@ -115,9 +129,24 @@ export function initPartyMenu({
         toast(rejoined ? "Reconnected." : "Partner connected.", { type: "success" });
       },
       onMessage(msg) {
-        if (msg.t.startsWith("rtc-")) return voice.receiveSignal(msg);
+        if (msg.t.startsWith("rtc-")) {
+          if (validVoiceSignal(msg)) session?.recordPeerActivity();
+          return voice.receiveSignal(msg);
+        }
         if (msg.t === "hello") delivery.connect(msg.chatId);
-        if (!delivery.receive(msg) && session) {
+        if (delivery.receive(msg)) {
+          // Delivery also consumes chat envelopes addressed to a different participant.
+          const addressed =
+            delivery.ready &&
+            delivery.partner &&
+            msg.from === delivery.partner &&
+            msg.to === delivery.id &&
+            Number.isSafeInteger(msg.seq) &&
+            msg.seq >= 1;
+          if (addressed || msg.t === "react" || (msg.t === "chat" && msg.seq === undefined)) {
+            session?.recordPeerActivity();
+          }
+        } else if (session) {
           const wasReady = session.ready;
           session.receive(msg);
           if (session.ready && !session.resumeFromGuest) resumeAt = null;
@@ -125,6 +154,7 @@ export function initPartyMenu({
         }
       },
       onVoice(packet) {
+        session?.recordPeerActivity();
         voice.receiveVoice(packet);
       },
       onClose({ left }) {
@@ -283,9 +313,20 @@ export function initPartyMenu({
   }
 
   function connectedMessage() {
-    if (!media.ready) return "Connected. Open your copy of the video.";
-    if (!session?.ready) return "Connected. Waiting for your partner to open a video.";
-    return "Connected. Play, pause and seeking are shared. Chat with the chat button, talk with the mic button.";
+    if (!media.ready) return "Open your copy of the video.";
+    if (!session?.ready) return "Waiting for your partner to open a video.";
+    return "Play, pause and seeking are shared. Chat with the chat button, talk with the mic button.";
+  }
+
+  function peerHealthLabel() {
+    return PEER_HEALTH_LABEL[session?.peerHealth ?? "connected"];
+  }
+
+  function updatePeerHealth() {
+    const label = peerHealthLabel();
+    const status = menu.querySelector("[data-peer-health]");
+    if (status) status.textContent = `${label}.`;
+    button.title = `Watch together · ${label.toLowerCase()}`;
   }
 
   function render() {
@@ -303,7 +344,7 @@ export function initPartyMenu({
     else if (status === "waiting")
       body = `${code}${action("copy", "copy", "Copy code")}${note("Send this code to your partner. Waiting for them to join…")}<div class="menu-sep"></div>${action("leave", "x", "Stop")}`;
     else if (status === "connected")
-      body = `${note(`<span class="party-dot"></span>${connectedMessage()}`)}${note("When you play a video from a link, the link opens for both viewers.")}${state.role === "host" ? code : ""}${voiceUi.section()}<div class="menu-sep"></div>${action("leave", "x", "Leave")}`;
+      body = `${note(`<span class="party-dot"></span>Relay online. <span role="status" aria-label="Partner connection" data-peer-health>${peerHealthLabel()}.</span>`)}${note(connectedMessage())}${note("When you play a video from a link, the link opens for both viewers.")}${state.role === "host" ? code : ""}${voiceUi.section()}<div class="menu-sep"></div>${action("leave", "x", "Leave")}`;
     else
       body = `${note("Watch in sync with someone on another device. You each open your own copy of the same video; only play, pause, seeking, chat and voice are shared.")}
         ${action("host", "users", "Create a code")}
@@ -338,7 +379,7 @@ export function initPartyMenu({
     chat.setAvailable(paired);
     startTools.hidden = !paired;
     button.classList.toggle("on", status === "connected");
-    button.title = status === "connected" ? "Watch together · connected" : "Watch together";
+    button.title = status === "connected" ? `Watch together · ${peerHealthLabel().toLowerCase()}` : "Watch together";
   }
 
   function relayFields() {

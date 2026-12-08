@@ -345,6 +345,91 @@ describe("SyncSession", () => {
   });
 });
 
+describe("partner connection health", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  function monitor() {
+    const send = vi.fn();
+    const onPeerHealth = vi.fn();
+    const media = fakeMedia();
+    media.ready = false;
+    const session = new SyncSession({ media, send, leader: false, onPeerHealth });
+    session.start();
+    return { session, send, onPeerHealth };
+  }
+
+  it("reports both thresholds and continues probing every five seconds without media", () => {
+    const { session, send, onPeerHealth } = monitor();
+    vi.advanceTimersByTime(14_999);
+    expect(session.peerHealth).toBe("connected");
+    vi.advanceTimersByTime(1);
+    expect(session.peerHealth).toBe("slow");
+    vi.advanceTimersByTime(14_999);
+    expect(session.peerHealth).toBe("slow");
+    vi.advanceTimersByTime(1);
+    expect(session.peerHealth).toBe("unresponsive");
+    vi.advanceTimersByTime(15_000);
+    expect(send.mock.calls.map(([msg]) => msg).filter((msg) => msg.t === "ping")).toEqual(
+      Array.from({ length: 10 }, (_, i) => ({ t: "ping", sent: i * 5000 })),
+    );
+    expect(onPeerHealth.mock.calls).toEqual([["slow"], ["unresponsive"]]);
+
+    session.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("resets the full deadline on valid traffic even when playback is not ready", () => {
+    const { session, onPeerHealth } = monitor();
+    vi.advanceTimersByTime(12_500);
+    session.receive({ t: "hello", duration: null });
+    vi.advanceTimersByTime(14_999);
+    expect(session.peerHealth).toBe("connected");
+    vi.advanceTimersByTime(1);
+    expect(session.peerHealth).toBe("slow");
+    session.receive({ t: "tick", playing: false, time: 20, rate: 1 });
+    expect(session.peerHealth).toBe("connected");
+    expect(session.ready).toBe(false);
+    expect(onPeerHealth.mock.calls).toEqual([["slow"], ["connected"]]);
+  });
+
+  it("ignores malformed traffic and recovers immediately on a late partner pong", () => {
+    const { session, onPeerHealth } = monitor();
+    vi.advanceTimersByTime(20_000);
+    for (const msg of [
+      { t: "unknown" },
+      { t: "hello", duration: "100" },
+      { t: "state", playing: "false", time: 20, rate: 1 },
+      { t: "ping", sent: "20000" },
+      { t: "pong", sent: 60_000 },
+    ]) {
+      session.receive(msg);
+    }
+    vi.advanceTimersByTime(11_000);
+    expect(session.peerHealth).toBe("unresponsive");
+    session.receive({ t: "pong", sent: 0 });
+    expect(session.peerHealth).toBe("connected");
+    expect(session.latency).toBe(0);
+    expect(onPeerHealth.mock.calls).toEqual([["slow"], ["unresponsive"], ["connected"]]);
+  });
+
+  it("uses validated traffic from other party features and ignores it after stop", () => {
+    const { session, onPeerHealth } = monitor();
+    vi.advanceTimersByTime(31_000);
+    session.recordPeerActivity();
+    expect(session.peerHealth).toBe("connected");
+    vi.advanceTimersByTime(15_000);
+    session.stop();
+    onPeerHealth.mockClear();
+    session.recordPeerActivity();
+    vi.advanceTimersByTime(60_000);
+    expect(onPeerHealth).not.toHaveBeenCalled();
+  });
+});
+
 describe("chat messages", () => {
   it("trims text and names, and drops empty text", () => {
     expect(chatMessage("  hi  ", "  Sam  Lee ")).toEqual({ t: "chat", text: "hi", name: "Sam Lee" });
