@@ -25,7 +25,7 @@ const subInput = $("subInput");
 
 renderIcons();
 const subs = new SubtitleManager(video);
-const controls = initControls({ stage, video });
+const controls = initControls({ stage, video, playVideo: () => partyMenu.playVideo() });
 initGestures({ stage, video, controls });
 const audio = new AudioTracks(video);
 initAudioMenu({ button: $("audioBtn"), menu: $("audioMenu"), audio, onSelect: switchAudio, onAddLink: askAudioLink });
@@ -48,7 +48,7 @@ const partyMenu = initPartyMenu({
   micButton: $("micBtn"),
   voiceMode: $("voiceMode"),
   onDuck: controls.setDuck,
-  onVideoLink: (url) => openLink(url, { fromPartner: true }),
+  onVideoLink: (url, shared) => openLink(url, { shared }),
   isOpeningLink: () => Boolean(pendingLink),
 });
 const linkForms = initLinkForms({
@@ -119,8 +119,8 @@ function openFiles(files) {
 // ----- opening media -----
 const isMatroska = (name) => /\.(mkv|mka|webm)$/i.test(name);
 
-/** Resets per-video state and starts playing `src`. Returns the new video's codec state. */
-function startVideo(src, name, { link = false, cors = false, fromPartner = false } = {}) {
+/** Resets per-video state and opens `src`. Returns the new video's codec state. */
+function startVideo(src, name, { link = false, cors = false, shared = null } = {}) {
   pendingLink = null;
   scan?.abort();
   scan = new AbortController();
@@ -131,12 +131,11 @@ function startVideo(src, name, { link = false, cors = false, fromPartner = false
   videoUrl = link ? null : src;
   if (cors) video.crossOrigin = "anonymous";
   else video.removeAttribute("crossorigin");
+  if (shared) video.preload = "auto";
+  else video.removeAttribute("preload");
+  partyMenu.setVideoSource(shared);
   video.src = src;
-  video.play().catch((err) => {
-    if (fromPartner && err.name === "NotAllowedError") {
-      toast("Your partner opened a video. Press play to start watching.", { duration: 6000 });
-    }
-  });
+  if (!shared) partyMenu.playVideo();
 
   app.classList.remove("is-empty");
   partyMenu.showPlayer();
@@ -155,13 +154,16 @@ function openVideo(file) {
 // (audio tracks, HEVC check) also needs the server to allow CORS range requests. Embedded subtitles aren't
 // scanned for links: they're spread through the whole file, so finding them means downloading all of it.
 // When it allows CORS the video is loaded in CORS mode, else Web Audio (used to swap in another audio track) only gets silence from it.
-async function openLink(url, { fromPartner = false } = {}) {
-  if (!fromPartner) partyMenu.shareVideoLink(url);
+async function openLink(url, { shared = partyMenu.shareVideoLink(url) } = {}) {
+  if (shared === null) {
+    toast("This link can't be shared right now. Check the link and your partner's connection.", { type: "error" });
+    return;
+  }
   const name = nameFromUrl(url);
   const token = (pendingLink = {});
   const cors = await allowsCors(url, { signal: AbortSignal.timeout(5000) }).catch(() => false);
   if (token !== pendingLink) return;
-  const current = startVideo(url, name, { link: true, cors, fromPartner });
+  const current = startVideo(url, name, { link: true, cors, shared });
   const { signal } = scan;
   current.ready = openRemoteFile(url, { signal })
     .then((file) => {

@@ -125,12 +125,27 @@ describe("Watch Party reconnect", () => {
   let sockets;
   let menu;
   let video;
+  let party;
   const element = () =>
     Object.assign(new EventTarget(), {
       classList: { toggle: vi.fn() },
       append: vi.fn(),
       after: vi.fn(),
+      querySelector: () => null,
     });
+
+  function join() {
+    const event = new Event("submit", { cancelable: true });
+    Object.defineProperty(event, "target", { value: { elements: { code: { value: "abc234" } } } });
+    menu.dispatchEvent(event);
+    const socket = sockets.at(-1);
+    socket.message('{"type":"joined","player":2,"peer":true}');
+    return socket;
+  }
+
+  const appData = (socket, payload) => socket.message(JSON.stringify({ type: "app-data", payload }));
+  const frames = (socket) =>
+    socket.send.mock.calls.flatMap(([frame]) => (frame === "ping" ? [] : [JSON.parse(frame).payload]));
 
   function click(action) {
     const event = new Event("click");
@@ -151,7 +166,7 @@ describe("Watch Party reconnect", () => {
       },
     );
     vi.stubGlobal("addEventListener", vi.fn());
-    vi.stubGlobal("HTMLMediaElement", { HAVE_METADATA: 1 });
+    vi.stubGlobal("HTMLMediaElement", { HAVE_METADATA: 1, HAVE_FUTURE_DATA: 3 });
     menu = element();
     video = Object.assign(element(), {
       readyState: 1,
@@ -159,8 +174,16 @@ describe("Watch Party reconnect", () => {
       currentTime: 0,
       paused: true,
       playbackRate: 1,
+      play: vi.fn(async () => {
+        video.paused = false;
+        video.dispatchEvent(new Event("play"));
+      }),
+      pause: vi.fn(() => {
+        video.paused = true;
+        video.dispatchEvent(new Event("pause"));
+      }),
     });
-    initPartyMenu({
+    party = initPartyMenu({
       button: element(),
       startButton: element(),
       startTools: element(),
@@ -182,16 +205,9 @@ describe("Watch Party reconnect", () => {
   });
 
   it("recovers a guest after four failures and cancels future attempts on leave", async () => {
-    const event = new Event("submit", { cancelable: true });
-    Object.defineProperty(event, "target", { value: { elements: { code: { value: "abc234" } } } });
-    menu.dispatchEvent(event);
-    const original = sockets[0];
-    const appData = (socket, payload) => socket.message(JSON.stringify({ type: "app-data", payload }));
+    const original = join();
     const hello = { t: "hello", duration: 100, chatId: peerId, resumeAt: null };
     const text = chatMessage("Saved through the outage", "Guest");
-    const frames = (socket) =>
-      socket.send.mock.calls.flatMap(([frame]) => (frame === "ping" ? [] : [JSON.parse(frame).payload]));
-    original.message('{"type":"joined","player":2,"peer":true}');
     appData(original, hello);
     original.message('{"type":"peer-left","left":false}');
     const { sendText } = initPartyChat.mock.lastCall[0];
@@ -227,5 +243,35 @@ describe("Watch Party reconnect", () => {
     click("leave");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets).toHaveLength(8);
+  });
+
+  it("holds the opener at the player controls and reports a media failure without reconnecting", async () => {
+    const socket = join();
+    appData(socket, { t: "hello", duration: null, canShareVideo: true, waitForPeer: true });
+    const url = "https://example.com/movie.mp4";
+    const shared = party.shareVideoLink(url);
+    party.setVideoSource(shared);
+    video.src = url;
+    video.readyState = 3;
+    video.dispatchEvent(new Event("loadedmetadata"));
+    video.dispatchEvent(new Event("canplay"));
+    party.playVideo();
+    expect(video.play).not.toHaveBeenCalled();
+
+    appData(socket, { t: "hello", duration: 100, linkVersion: 2 });
+    appData(socket, { t: "video-link-status", status: "ready", linkVersion: 2, round: 0 });
+    expect(video.play).not.toHaveBeenCalled();
+    appData(socket, { t: "video-link-status", status: "started", linkVersion: 2, round: 0 });
+    await Promise.resolve();
+    expect(video.paused).toBe(false);
+
+    video.error = { code: 3 };
+    video.dispatchEvent(new Event("error"));
+    expect(video.paused).toBe(true);
+    expect(frames(socket)).toContainEqual({ t: "video-link-status", status: "failed", linkVersion: 2, round: 0 });
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(1);
+    party.playVideo();
+    expect(video.play).toHaveBeenCalledOnce();
   });
 });

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-08
+
+### Fixed
+
+- **Watch together partner health** is shown separately from the relay connection. The menu shows when the partner is slow or unresponsive, then returns to Connected when traffic resumes.
+- **Watch together shared links** load paused on both devices. The viewer who shared the link waits for their partner to start it. Buffering pauses both players until they're ready again. A playback failure or partner disconnect stops playback so the link can be reopened. Both viewers need CueBox 0.9.2 or newer for coordinated link playback.
+
 ## [0.9.1] - 2026-12-08
 
 ### Fixed
