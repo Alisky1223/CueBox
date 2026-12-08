@@ -6,7 +6,7 @@ import { load, save } from "./storage.js";
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const IDLE_MS = 2500;
 
-export function initControls({ stage, video }) {
+export function initControls({ stage, video, playVideo = () => video.play().catch(() => {}) }) {
   const $ = (id) => document.getElementById(id);
   const playBtn = $("playBtn");
   const muteBtn = $("muteBtn");
@@ -23,7 +23,7 @@ export function initControls({ stage, video }) {
   // ----- play / pause -----
   const togglePlay = () => {
     if (!video.src) return;
-    if (video.paused || video.ended) video.play().catch(() => {});
+    if (video.paused || video.ended) playVideo();
     else video.pause();
   };
   playBtn.onclick = togglePlay;
