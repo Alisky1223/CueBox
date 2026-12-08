@@ -8,9 +8,9 @@ All notable changes to this project are documented here. The format is based on
 
 ## [0.9.3] - 2026-12-08
 
-### added
+### Added
 
-- **Connection Log** now we can trace better the whole connection status and failures.
+- **Watch together connection log** records relay and partner latency, chat delivery time, socket close details, network and browser visibility changes, and outgoing congestion. Copy or download the log while connected to compare what each viewer experienced.
 
 ## [0.9.2] - 2026-12-08
 
