@@ -1,4 +1,7 @@
-const MAX_ENTRIES = 500;
+import manifest from "../../package.json" with { type: "json" };
+
+// Keep a full diagnostic session even with a message acknowledgement every second.
+const MAX_ENTRIES = 3000;
 
 /** Connection diagnostics kept across reloads, so a failed attempt can be looked at afterwards. */
 export class NetLog {
@@ -6,12 +9,14 @@ export class NetLog {
    * @param {object} [store]
    * @param {() => object[]} [store.load]
    * @param {(entries: object[]) => void} [store.save]
+   * @param {number} [store.saveDelayMs]
    * @param {() => number} [now]
    */
-  constructor({ load = () => [], save = () => {} } = {}, now = Date.now) {
+  constructor({ load = () => [], save = () => {}, saveDelayMs = 0 } = {}, now = Date.now) {
     const saved = load();
-    this.entries = Array.isArray(saved) ? saved : [];
+    this.entries = Array.isArray(saved) ? saved.slice(-MAX_ENTRIES) : [];
     this.persist = save;
+    this.saveDelayMs = saveDelayMs;
     this.now = now;
   }
 
@@ -20,12 +25,19 @@ export class NetLog {
     if (data && Object.keys(data).length) entry.d = data;
     this.entries.push(entry);
     if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES);
+    if (!this.saveDelayMs) return this.flush();
+    this.saveTimer ??= setTimeout(() => this.flush(), this.saveDelayMs);
+  }
+
+  flush() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
     this.persist(this.entries);
   }
 
   clear() {
     this.entries = [];
-    this.persist(this.entries);
+    this.flush();
   }
 
   text() {
@@ -43,6 +55,31 @@ export class NetLog {
 }
 
 export const noLog = { add() {} };
+
+export function recordAppVersion(log) {
+  log.add("app.version", { version: manifest.version });
+}
+
+export function watchNetwork(log, { win = globalThis, page = globalThis.document, nav = globalThis.navigator } = {}) {
+  const network = () =>
+    log.add("network.change", { online: nav?.onLine, effectiveType: nav?.connection?.effectiveType });
+  const visibility = () => {
+    log.add("page.visibility", { state: page.visibilityState });
+    if (page.visibilityState === "hidden") log.flush();
+  };
+  win.addEventListener?.("online", network);
+  win.addEventListener?.("offline", network);
+  nav?.connection?.addEventListener?.("change", network);
+  page?.addEventListener("visibilitychange", visibility);
+  network();
+  if (page) visibility();
+}
+
+const KNOWN_CLOSE_REASONS = new Set(["", "rejected", "Reconnected", "Message too large", "WebSocket error"]);
+
+export function diagnosticCloseReason(reason) {
+  return KNOWN_CLOSE_REASONS.has(reason) ? reason : "[redacted]";
+}
 
 /** Type, protocol and relay server of a candidate, never its address. */
 export function describeCandidate(c) {

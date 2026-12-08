@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chatMessage } from "../src/party/chat.js";
 import { PartyLink } from "../src/party/link.js";
+import { NetLog } from "../src/party/log.js";
 import { initPartyChat } from "../src/ui/party-chat.js";
 import { initPartyMenu } from "../src/ui/party-menu.js";
 
@@ -33,17 +34,23 @@ class MockSocket extends EventTarget {
   message(data) {
     this.dispatchEvent(new MessageEvent("message", { data }));
   }
+
+  closed(code, reason = "", wasClean = false) {
+    this.dispatchEvent(Object.assign(new Event("close"), { code, reason, wasClean }));
+  }
 }
 
 describe("Watch Party heartbeat", () => {
   let link;
   let handlers;
+  let log;
 
   beforeEach(() => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", MockSocket);
     handlers = { onOpen: vi.fn(), onClose: vi.fn(), onDisconnect: vi.fn(), onMessage: vi.fn() };
-    link = new PartyLink(handlers, undefined, "ws://localhost/ws");
+    log = new NetLog();
+    link = new PartyLink(handlers, log, "ws://localhost/ws");
   });
 
   afterEach(() => {
@@ -61,12 +68,15 @@ describe("Watch Party heartbeat", () => {
     return socket;
   }
 
+  const events = (name) => log.entries.filter(({ e }) => e === name).map(({ d }) => d);
+
   it("keeps the initial join deadline at 30 seconds", async () => {
     const failed = expect(link.join("abc234")).rejects.toMatchObject({ type: "network" });
     vi.advanceTimersByTime(29_999);
     expect(link.socket).toBeTruthy();
     vi.advanceTimersByTime(1);
     await failed;
+    expect(events("relay.timeout")).toEqual([{ connection: 1, role: "guest", phase: "join", idleMs: 30_000 }]);
   });
 
   it("tolerates multiple missed pongs and restarts the deadline on a delayed pong", async () => {
@@ -79,6 +89,15 @@ describe("Watch Party heartbeat", () => {
     vi.advanceTimersByTime(10_000);
     expect(socket.close).toHaveBeenCalledWith(4002);
     expect(handlers.onDisconnect).toHaveBeenCalledOnce();
+    socket.closed(4002, "", true);
+    expect(events("relay.pong")).toEqual([{ connection: 1, role: "guest", ping: 1, rttMs: 40_000, outstanding: 5 }]);
+    expect(events("relay.timeout")).toEqual([{ connection: 1, role: "guest", phase: "heartbeat", idleMs: 60_000 }]);
+    expect(events("relay.closed")[0]).toMatchObject({
+      source: "heartbeat-timeout",
+      requestedCode: 4002,
+      code: 4002,
+      wasClean: true,
+    });
   });
 
   it("counts relay traffic and ignores malformed or unrecognized frames", async () => {
@@ -103,6 +122,7 @@ describe("Watch Party heartbeat", () => {
     clock.mockRestore();
     expect(socket.send).toHaveBeenLastCalledWith("ping");
     expect(link.connected).toBe(true);
+    expect(events("relay.timer-gap")).toEqual([{ connection: 1, role: "guest", gapMs: 120_000 }]);
     vi.advanceTimersByTime(59_999);
     expect(link.connected).toBe(true);
     vi.advanceTimersByTime(1);
@@ -117,6 +137,65 @@ describe("Watch Party heartbeat", () => {
     expect(socket.send).toHaveBeenCalledOnce();
     socket.bufferedAmount = 0;
     expect(link.send({ t: "tick" })).toBe(true);
+    expect(events("relay.buffer")).toEqual([{ connection: 1, role: "guest", bytes: 100, trigger: "tick" }]);
+  });
+
+  it("captures a transport error's close frame after the next socket starts, without recording arbitrary text", async () => {
+    const first = await connect();
+    first.dispatchEvent(new Event("error"));
+    const joining = link.reconnect();
+    const second = link.socket;
+    second.message('{"type":"joined","player":2,"peer":true}');
+    await joining;
+    first.closed(1006, "https://example.com/private?token=secret");
+    expect(events("relay.closed")).toEqual([
+      {
+        connection: 1,
+        role: "guest",
+        source: "socket-error",
+        type: "network",
+        requestedCode: undefined,
+        code: 1006,
+        wasClean: false,
+        reason: "[redacted]",
+      },
+    ]);
+    expect(link.connected).toBe(true);
+    expect(log.text()).not.toContain("secret");
+    link.leave();
+    second.closed(4000, "", true);
+    expect(events("relay.closed").at(-1)).toMatchObject({ connection: 2, source: "leave", code: 4000, wasClean: true });
+    expect(handlers.onDisconnect).toHaveBeenCalledOnce();
+  });
+
+  it("logs RTT from an isolated relay ping", async () => {
+    const socket = await connect();
+    vi.advanceTimersByTime(10_000);
+    expect(log.entries.find(({ e }) => e === "relay.ping")).toMatchObject({
+      t: expect.any(Number),
+      d: { connection: 1, role: "guest", ping: 1 },
+    });
+    vi.advanceTimersByTime(27);
+    socket.message("pong");
+    expect(events("relay.pong")).toEqual([{ connection: 1, role: "guest", ping: 1, rttMs: 27, outstanding: 1 }]);
+  });
+
+  it("distinguishes a server close frame from an inactivity timeout", async () => {
+    const socket = await connect();
+    socket.closed(1011, "WebSocket error", true);
+    expect(events("relay.closed")).toEqual([
+      {
+        connection: 1,
+        role: "guest",
+        source: "socket-close",
+        type: "network",
+        code: 1011,
+        reason: "WebSocket error",
+        wasClean: true,
+      },
+    ]);
+    expect(events("relay.timeout")).toEqual([]);
+    expect(handlers.onDisconnect).toHaveBeenCalledOnce();
   });
 });
 

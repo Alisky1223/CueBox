@@ -1,3 +1,5 @@
+import { noLog } from "./log.js";
+
 export const MAX_TEXT = 500;
 export const MAX_NAME = 24;
 export const REACTIONS = ["👍", "😂", "😮", "😢", "❤️", "🔥"];
@@ -34,10 +36,12 @@ const makeChatId = () =>
 
 /** Keeps text tied to the same partner across reconnects. Acks refer to the current sender's sequence. */
 export class ChatDelivery {
-  constructor({ send, receive, updateStatus }) {
+  constructor({ send, receive, updateStatus, log = noLog, now = () => performance.now() }) {
     this.send = send;
     this.show = receive;
     this.updateStatus = updateStatus;
+    this.log = log;
+    this.now = now;
     this.pending = new Map();
     this.reset();
   }
@@ -79,7 +83,7 @@ export class ChatDelivery {
     }
     if (this.pending.size >= MAX_PENDING_CHAT) return null;
     const seq = ++this.nextMessage;
-    this.pending.set(seq, { msg, sent: false });
+    this.pending.set(seq, { msg, sent: false, queuedAt: this.now(), attempts: 0 });
     if (this.ready) this.flush();
     return { id: seq, status: "Pending" };
   }
@@ -90,6 +94,8 @@ export class ChatDelivery {
       if (pending.sent) continue;
       if (!this.send({ ...pending.msg, seq, from: this.id, to: this.partner })) break;
       pending.sent = true;
+      pending.sentAt = this.now();
+      pending.attempts++;
     }
   }
 
@@ -111,7 +117,18 @@ export class ChatDelivery {
     )
       return true;
     if (msg.t === "chat-ack") {
-      if (this.pending.delete(seq)) this.updateStatus(seq, "Delivered");
+      const pending = this.pending.get(seq);
+      if (pending) {
+        this.pending.delete(seq);
+        const now = this.now();
+        this.log.add("chat.ack", {
+          seq,
+          deliveryMs: Math.round(now - pending.queuedAt),
+          sinceSendMs: pending.sentAt === undefined ? undefined : Math.round(now - pending.sentAt),
+          attempts: pending.attempts,
+        });
+        this.updateStatus(seq, "Delivered");
+      }
       return true;
     }
     if (seq > this.lastReceived) {
