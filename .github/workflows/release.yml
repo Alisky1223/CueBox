@@ -50,8 +50,14 @@ jobs:
             exit 1
           fi
 
-      - name: Create release
-        run: gh release create "$GITHUB_REF_NAME" CueBox.html --title "CueBox $GITHUB_REF_NAME" --notes-file notes.md
+      - name: Publish release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "CueBox $GITHUB_REF_NAME" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" CueBox.html
+          else
+            gh release create "$GITHUB_REF_NAME" CueBox.html --verify-tag --title "CueBox $GITHUB_REF_NAME" --notes-file notes.md
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
 
