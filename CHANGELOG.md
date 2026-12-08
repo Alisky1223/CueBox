@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-08
+
+### added
+
+- **Connection Log** now we can trace better the whole connection status and failures.
+
 ## [0.9.2] - 2026-12-08
 
 ### Fixed
