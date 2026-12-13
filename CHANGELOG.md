@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Watch together connection health** starts as _Verifying partner connection_ and only reports Connected after the partner's own updates arrive, so an open relay socket is no longer mistaken for a working session. The menu also shows the measured one-way latency.
+- **Watch together recovery** reopens the room automatically when the partner stops answering for 30 seconds, instead of leaving a session that can never sync. Both viewers rebuild the session after a rejoin, and a clean rejoin no longer tells the partner the seat went empty.
+- **Watch together playback drift** between 0.12 and 0.5 seconds is corrected by easing the playback rate by three percent for up to four seconds instead of seeking, so small timing differences after a reconnect no longer stutter the video. Larger drift still seeks.
+- **Watch together heartbeats** keep flowing on mildly congested sockets; only a congested socket (4 KB buffered) drops a heartbeat.
+
 ## [0.9.3] - 2026-12-08
 
 ### Added

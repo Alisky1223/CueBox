@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chatMessage } from "../src/party/chat.js";
+import { ChatDelivery, chatMessage } from "../src/party/chat.js";
 import { PartyLink } from "../src/party/link.js";
 import { NetLog } from "../src/party/log.js";
+import { SyncSession } from "../src/party/sync.js";
 import { initPartyChat } from "../src/ui/party-chat.js";
 import { initPartyMenu } from "../src/ui/party-menu.js";
+import { toast } from "../src/ui/toast.js";
 
 vi.mock("../src/ui/party-chat.js", () => ({
   initPartyChat: vi.fn(() => ({ setAvailable: vi.fn(), receive: vi.fn(), updateStatus: vi.fn(), reset: vi.fn() })),
@@ -79,6 +81,15 @@ describe("Watch Party heartbeat", () => {
     expect(events("relay.timeout")).toEqual([{ connection: 1, role: "guest", phase: "join", idleMs: 30_000 }]);
   });
 
+  it("releases the old socket when a rejoin never joins", async () => {
+    const first = await connect();
+    const rejoining = expect(link.reconnect()).rejects.toMatchObject({ type: "network" });
+    vi.advanceTimersByTime(30_000);
+    await rejoining;
+    // The replaced socket must not keep a seat at the relay after its replacement failed.
+    expect(first.close).toHaveBeenCalledWith(4001, "Reconnected");
+  });
+
   it("tolerates multiple missed pongs and restarts the deadline on a delayed pong", async () => {
     const socket = await connect();
     vi.advanceTimersByTime(50_000);
@@ -129,15 +140,17 @@ describe("Watch Party heartbeat", () => {
     expect(socket.close).toHaveBeenCalledWith(4002);
   });
 
-  it("drops playback ticks while the socket already has buffered frames", async () => {
+  it("drops playback ticks once the socket is congested but keeps control messages", async () => {
     const socket = await connect();
-    socket.bufferedAmount = 100;
+    socket.bufferedAmount = 4095;
+    expect(link.send({ t: "tick" })).toBe(true);
+    socket.bufferedAmount = 4096;
     expect(link.send({ t: "tick" })).toBe(false);
     expect(link.send({ t: "state" })).toBe(true);
-    expect(socket.send).toHaveBeenCalledOnce();
+    expect(socket.send).toHaveBeenCalledTimes(2);
     socket.bufferedAmount = 0;
     expect(link.send({ t: "tick" })).toBe(true);
-    expect(events("relay.buffer")).toEqual([{ connection: 1, role: "guest", bytes: 100, trigger: "tick" }]);
+    expect(events("relay.buffer")).toEqual([{ connection: 1, role: "guest", bytes: 4096, trigger: "tick" }]);
   });
 
   it("captures a transport error's close frame after the next socket starts, without recording arbitrary text", async () => {
@@ -234,6 +247,7 @@ describe("Watch Party reconnect", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    toast.mockClear();
     sockets = [];
     vi.stubGlobal(
       "WebSocket",
@@ -309,7 +323,7 @@ describe("Watch Party reconnect", () => {
     const recovered = sockets.at(-1);
     recovered.message('{"type":"joined","player":2,"peer":true}');
     appData(recovered, hello);
-    expect(menu.innerHTML).toContain("Connected.");
+    expect(menu.innerHTML).toContain("Relay online");
     const sent = frames(recovered);
     expect(sent.filter((msg) => msg.t === "chat")).toEqual([{ ...text, from: sent[0].chatId, to: peerId, seq: 1 }]);
     expect(sent.filter((msg) => msg.t === "state").map((msg) => msg.time)).toEqual([75]);
@@ -322,6 +336,30 @@ describe("Watch Party reconnect", () => {
     click("leave");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets).toHaveLength(8);
+  });
+
+  it("only announces a successful connection after the partner answers", () => {
+    const socket = join();
+    expect(menu.innerHTML).toContain("Verifying partner connection");
+    expect(toast).not.toHaveBeenCalledWith("Partner connected.", expect.anything());
+    appData(socket, { t: "hello", duration: 100, chatId: peerId, resumeAt: null });
+    expect(toast).toHaveBeenCalledWith("Partner connected.", { type: "success" });
+  });
+
+  it("reopens the room when the partner stops answering", async () => {
+    join();
+    expect(sockets).toHaveLength(1);
+    // Without any partner traffic the session stays verifying, then slow, then unresponsive.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sockets).toHaveLength(2);
+    expect(menu.innerHTML).toContain("Reconnecting");
+
+    const reopened = sockets.at(-1);
+    reopened.message('{"type":"joined","player":2,"peer":true}');
+    expect(menu.innerHTML).toContain("Relay online");
+    expect(toast).not.toHaveBeenCalledWith("Reconnected.", expect.anything());
+    appData(reopened, { t: "hello", duration: 100, chatId: peerId, resumeAt: null });
+    expect(toast).toHaveBeenCalledWith("Reconnected.", { type: "success" });
   });
 
   it("holds the opener at the player controls and reports a media failure without reconnecting", async () => {
@@ -352,5 +390,181 @@ describe("Watch Party reconnect", () => {
     expect(sockets).toHaveLength(1);
     party.playVideo();
     expect(video.play).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Watch Party replacement session", () => {
+  let sockets;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sockets = [];
+    vi.stubGlobal(
+      "WebSocket",
+      class extends MockSocket {
+        constructor(url) {
+          super(url);
+          sockets.push(this);
+        }
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function fakeMedia() {
+    return {
+      ready: true,
+      seeking: false,
+      time: 0,
+      duration: 100,
+      playing: false,
+      rate: 1,
+      play() {
+        this.playing = true;
+      },
+      pause() {
+        this.playing = false;
+      },
+      seek(time) {
+        this.time = time;
+      },
+      setRate(rate) {
+        this.rate = rate;
+      },
+    };
+  }
+
+  function side(leader) {
+    const media = fakeMedia();
+    const chats = [];
+    const status = [];
+    const opened = vi.fn();
+    let session = null;
+    const delivery = new ChatDelivery({
+      send: (msg) => link.send(msg),
+      receive: (msg) => chats.push(msg),
+      updateStatus: (seq, state) => status.push([seq, state]),
+    });
+    const handlers = {
+      onOpen() {
+        delivery.disconnect();
+        start();
+      },
+      onPeerRestart() {
+        delivery.disconnect();
+        start();
+      },
+      onClose() {
+        session?.stop();
+        session = null;
+      },
+      onMessage(msg) {
+        if (msg.t === "hello") delivery.connect(msg.chatId);
+        if (!delivery.receive(msg)) session?.receive(msg);
+      },
+      onDisconnect() {},
+    };
+    const link = new PartyLink(handlers, new NetLog(), "ws://localhost/ws");
+    function start() {
+      session?.stop();
+      session = new SyncSession({ media, leader, chatId: delivery.id, send: (msg) => link.send(msg) });
+      session.start();
+      opened();
+    }
+    return {
+      link,
+      opened,
+      media,
+      chats,
+      status,
+      delivery,
+      get session() {
+        return session;
+      },
+    };
+  }
+
+  /** Moves new app-data frames between two sockets the way the relay does, never replaying earlier ones. */
+  function relay() {
+    const seen = new Map();
+    const drain = (a, b) => {
+      const calls = a.send.mock.calls;
+      for (let n = seen.get(a) ?? 0; n < calls.length; n++) {
+        const frame = calls[n][0];
+        if (frame === "ping") continue;
+        const { payload } = JSON.parse(frame);
+        b.message(JSON.stringify({ type: "app-data", payload }));
+      }
+      seen.set(a, calls.length);
+    };
+    return (from, to) => {
+      for (let i = 0; i < 10; i++) {
+        const before = (seen.get(from) ?? 0) + (seen.get(to) ?? 0);
+        drain(from, to);
+        drain(to, from);
+        if ((seen.get(from) ?? 0) + (seen.get(to) ?? 0) === before) return;
+      }
+    };
+  }
+
+  it("freshly handshakes both viewers when only one socket is replaced", async () => {
+    const host = side(true);
+    const guest = side(false);
+    const pipe = relay();
+
+    const hosting = host.link.host();
+    const hostSocket = host.link.socket;
+    hostSocket.message('{"type":"joined","player":1,"peer":false}');
+    await hosting;
+    const code = host.link.code;
+
+    const joining = guest.link.join(code);
+    const guestSocket = guest.link.socket;
+    guestSocket.message('{"type":"joined","player":2,"peer":true}');
+    await joining;
+    hostSocket.message('{"type":"peer-joined"}');
+    expect(host.opened).toHaveBeenCalledTimes(1);
+
+    pipe(hostSocket, guestSocket);
+    expect(host.session.ready).toBe(true);
+    expect(guest.session.ready).toBe(true);
+
+    host.media.time = 42;
+    host.media.playing = true;
+    host.session.localChange();
+    pipe(hostSocket, guestSocket);
+    expect(guest.media.playing).toBe(true);
+    expect(guest.media.time).toBeCloseTo(42, 1);
+
+    const pendingChat = guest.delivery.sendText(chatMessage("still here", "Guest"));
+    expect(pendingChat).toEqual({ id: 1, status: "Pending" });
+
+    // Only the guest reconnects; the relay reports a replacement, not a departure.
+    const rejoin = guest.link.connect(code, "guest");
+    const guestSocket2 = guest.link.socket;
+    guestSocket2.message('{"type":"joined","player":2,"peer":true}');
+    await rejoin;
+    hostSocket.message('{"type":"peer-joined"}');
+    expect(guestSocket.close).toHaveBeenCalledWith(4001, "Reconnected");
+    expect(guest.opened).toHaveBeenCalledTimes(2);
+    expect(host.opened).toHaveBeenCalledTimes(2);
+
+    // The replacement sockets carry no session state until both sides exchange fresh hellos.
+    expect(host.session.ready).toBe(false);
+    expect(guest.session.ready).toBe(false);
+    pipe(hostSocket, guestSocket2);
+    expect(host.session.ready).toBe(true);
+    expect(guest.session.ready).toBe(true);
+    expect(host.chats.map((msg) => msg.text)).toContain("still here");
+    expect(guest.status).toContainEqual([1, "Delivered"]);
+
+    guest.media.seek(10);
+    guest.session.localChange();
+    pipe(hostSocket, guestSocket2);
+    expect(host.media.time).toBeCloseTo(10, 1);
   });
 });

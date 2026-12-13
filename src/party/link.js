@@ -8,6 +8,8 @@ const DEAD_TIMEOUT_MS = 60000;
 const MAX_PENDING_PINGS = 12;
 const BUFFER_SAMPLE_MS = 1000;
 const LARGE_BUFFER_BYTES = 16 * 1024;
+// Ticks are tiny and stale quickly, so only drop them once the socket is genuinely behind.
+const TICK_DROP_BYTES = 4 * 1024;
 const REJECT_REASONS = ["room-full", "peer-unavailable", "bad-room"];
 const LEFT = 4000;
 const LOCAL_RELAY_URL = "ws://127.0.0.1:8787/ws";
@@ -44,6 +46,7 @@ export class PartyLink {
     this.code = null;
     this.role = null;
     this.token = null;
+    this.retiring = null;
     this.peer = false;
     this.voiceRelay = false;
     this.supportsVoiceRelay = false;
@@ -85,7 +88,12 @@ export class PartyLink {
 
     this.code = code;
     this.role = role;
+    // A new socket has to confirm the partner again; without this a reconnect with a still-present peer never
+    // reports onOpen, and the menu stays stuck on "Reconnecting".
+    this.peer = false;
+    const previous = this.socket;
     const socket = (this.socket = new WebSocket(url));
+    this.retiring = previous && previous !== socket ? previous : null;
     const connection = ++this.connectionId;
     this.lastBufferSampleAt = -Infinity;
     const diagnostic = (event, data) => this.log.add(event, { connection, role, ...data });
@@ -104,6 +112,13 @@ export class PartyLink {
       let lastReceivedAt;
       let lastTickAt;
       let closure;
+      // A replaced socket must not outlive the connection that superseded it, or the room can keep routing
+      // to a connection this client no longer listens to.
+      const releasePrevious = () => {
+        const old = this.retiring;
+        this.retiring = null;
+        if (old && old.readyState === WebSocket.OPEN) old.close(4001, "Reconnected");
+      };
       const received = () => {
         lastReceivedAt = performance.now();
       };
@@ -116,6 +131,7 @@ export class PartyLink {
         clearTimeout(timeout);
         clearInterval(pinger);
         if (this.socket !== socket) return;
+        releasePrevious();
         closing(source, type, code);
         this.socket = null;
         this.peer = false;
@@ -218,6 +234,7 @@ export class PartyLink {
             if (canMatchPongs) pendingPings.push({ number, at });
             diagnostic("relay.ping", { ping: number });
           }, PING_MS);
+          releasePrevious();
           resolve();
           if (event.peer === true) this.setPeer(true);
           return;
@@ -226,7 +243,10 @@ export class PartyLink {
         if (event?.type === "peer-joined") {
           received();
           this.peerVoiceRelay = event.peerVoiceRelay === true;
-          this.setPeer(true);
+          // A partner that was already present has replaced its socket, not re-joined the room. It needs a
+          // fresh session on this side too, or neither side receives the hello that makes playback ready.
+          if (this.peer) this.handlers.onPeerRestart?.();
+          else this.setPeer(true);
         } else if (event?.type === "peer-left") {
           received();
           this.peerVoiceRelay = false;
@@ -248,7 +268,7 @@ export class PartyLink {
 
   send(msg) {
     if (!this.connected) return false;
-    if (msg.t === "tick" && this.socket.bufferedAmount > 0) {
+    if (msg.t === "tick" && this.socket.bufferedAmount >= TICK_DROP_BYTES) {
       this.sampleBuffer("tick");
       return false;
     }
@@ -281,10 +301,13 @@ export class PartyLink {
 
   leave() {
     const socket = this.socket;
-    this.socket = this.code = this.role = this.token = null;
+    const retiring = this.retiring;
+    this.socket = this.code = this.role = this.token = this.retiring = null;
     this.peer = false;
     this.cancel?.();
     this.cancel = null;
+    // A superseded socket still holds a seat at the relay; leaving must release both.
+    if (retiring && retiring.readyState === WebSocket.OPEN) retiring.close(LEFT);
     socket?.close(LEFT);
   }
 }

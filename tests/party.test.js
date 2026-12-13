@@ -11,7 +11,7 @@ import {
 } from "../src/party/chat.js";
 import { makeCode, parseCode } from "../src/party/code.js";
 import { NetLog } from "../src/party/log.js";
-import { HEARTBEAT_MS, SyncSession } from "../src/party/sync.js";
+import { HEARTBEAT_MS, SEEK_DRIFT, SyncSession } from "../src/party/sync.js";
 
 describe("party codes", () => {
   it("makes 6-char codes that parse back", () => {
@@ -184,7 +184,7 @@ describe("SyncSession", () => {
     expect(Math.abs(p.guestMedia.time - p.hostMedia.time)).toBeLessThan(0.5);
   });
 
-  it("ignores small drift", () => {
+  it("ignores drift inside the smoothing window", () => {
     const p = pair();
     p.host.start();
     p.guest.start();
@@ -192,9 +192,106 @@ describe("SyncSession", () => {
     p.flush();
     p.advance(HEARTBEAT_MS * 2);
     const seek = vi.spyOn(p.guestMedia, "seek");
-    p.guestMedia.time += 0.2;
+    p.guestMedia.time += 0.1;
     p.advance(HEARTBEAT_MS);
     expect(seek).not.toHaveBeenCalled();
+    expect(p.guestMedia.rate).toBe(1);
+  });
+
+  it("eases the playback rate for small drift and restores it once synced", () => {
+    const p = pair();
+    p.host.start();
+    p.guest.start();
+    p.hostMedia.play();
+    p.flush();
+    p.advance(HEARTBEAT_MS * 2);
+    const seek = vi.spyOn(p.guestMedia, "seek");
+    p.guestMedia.time -= 0.3;
+    p.advance(HEARTBEAT_MS);
+    expect(seek).not.toHaveBeenCalled();
+    expect(p.guestMedia.rate).toBeGreaterThan(1);
+    for (let i = 0; i < 6 && p.guestMedia.rate !== 1; i++) p.advance(HEARTBEAT_MS);
+    expect(seek).not.toHaveBeenCalled();
+    expect(p.guestMedia.rate).toBe(1);
+  });
+
+  it.each([
+    [0.5, 0.015],
+    [1, 0.03],
+    [2, 0.06],
+  ])("corrects %sx by three percent", (rate, delta) => {
+    const media = fakeMedia();
+    media.playing = true;
+    media.rate = rate;
+    const session = new SyncSession({ media, leader: false, send: () => {} });
+    session.receive({ t: "hello", duration: 100 });
+    session.apply({ playing: true, time: 0.3, rate }, SEEK_DRIFT);
+    expect(media.rate).toBeCloseTo(rate + delta, 6);
+    session.stop();
+  });
+
+  it("ends a correction on the leader without waiting for another partner message", () => {
+    const media = fakeMedia();
+    media.time = 10;
+    media.playing = true;
+    const session = new SyncSession({ media, leader: true, send: () => {} });
+    session.receive({ t: "hello", duration: 100 });
+    // The follower reports a time just far enough off to smooth rather than seek.
+    session.receive({ t: "state", playing: true, time: media.time - 0.13, rate: 1 });
+    expect(media.rate).toBeLessThan(1);
+    // Only the leader's own heartbeats run from here; the correction still has to end by itself.
+    vi.advanceTimersByTime(4000);
+    expect(media.rate).toBe(1);
+    session.stop();
+  });
+
+  it("keeps a speed the user picks while a correction is running", () => {
+    const p = pair();
+    p.host.start();
+    p.guest.start();
+    p.hostMedia.play();
+    p.flush();
+    p.advance(HEARTBEAT_MS * 2);
+    p.guestMedia.time -= 0.3;
+    p.advance(HEARTBEAT_MS);
+    expect(p.guestMedia.rate).toBeGreaterThan(1);
+    p.guestMedia.setRate(1.5);
+    p.flush();
+    expect(p.guestMedia.rate).toBe(1.5);
+    expect(p.hostMedia.rate).toBe(1.5);
+    p.advance(HEARTBEAT_MS * 3);
+    expect(p.guestMedia.rate).toBe(1.5);
+    expect(p.hostMedia.rate).toBe(1.5);
+  });
+
+  it("drops a correction when playback pauses locally", () => {
+    const p = pair();
+    p.host.start();
+    p.guest.start();
+    p.hostMedia.play();
+    p.flush();
+    p.advance(HEARTBEAT_MS * 2);
+    p.guestMedia.time -= 0.3;
+    p.advance(HEARTBEAT_MS);
+    expect(p.guestMedia.rate).toBeGreaterThan(1);
+    p.guestMedia.pause();
+    p.flush();
+    expect(p.guestMedia.rate).toBe(1);
+    expect(p.hostMedia.playing).toBe(false);
+  });
+
+  it("restores the nominal rate when the session stops during a correction", () => {
+    const p = pair();
+    p.host.start();
+    p.guest.start();
+    p.hostMedia.play();
+    p.flush();
+    p.advance(HEARTBEAT_MS * 2);
+    p.guestMedia.time -= 0.3;
+    p.advance(HEARTBEAT_MS);
+    expect(p.guestMedia.rate).toBeGreaterThan(1);
+    p.guest.stop();
+    expect(p.guestMedia.rate).toBe(1);
   });
 
   it("lines up exactly on a partner's pause", () => {
@@ -481,8 +578,9 @@ describe("partner connection health", () => {
 
   it("reports both thresholds and continues probing every five seconds without media", () => {
     const { session, send, onPeerHealth } = monitor();
+    expect(session.peerHealth).toBe("verifying");
     vi.advanceTimersByTime(14_999);
-    expect(session.peerHealth).toBe("connected");
+    expect(session.peerHealth).toBe("verifying");
     vi.advanceTimersByTime(1);
     expect(session.peerHealth).toBe("slow");
     vi.advanceTimersByTime(14_999);
@@ -499,10 +597,23 @@ describe("partner connection health", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("only reports connected after the partner answers a probe", () => {
+    const { session, onPeerHealth } = monitor();
+    vi.advanceTimersByTime(10_000);
+    expect(session.peerHealth).toBe("verifying");
+    expect(onPeerHealth).not.toHaveBeenCalled();
+    session.receive({ t: "pong", sent: 9000 });
+    expect(session.peerHealth).toBe("connected");
+    expect(session.verified).toBe(true);
+    expect(session.latency).toBe(500);
+    expect(onPeerHealth.mock.calls).toEqual([["connected"]]);
+  });
+
   it("resets the full deadline on valid traffic even when playback is not ready", () => {
     const { session, onPeerHealth } = monitor();
     vi.advanceTimersByTime(12_500);
     session.receive({ t: "hello", duration: null });
+    expect(session.peerHealth).toBe("connected");
     vi.advanceTimersByTime(14_999);
     expect(session.peerHealth).toBe("connected");
     vi.advanceTimersByTime(1);
@@ -510,7 +621,7 @@ describe("partner connection health", () => {
     session.receive({ t: "tick", playing: false, time: 20, rate: 1 });
     expect(session.peerHealth).toBe("connected");
     expect(session.ready).toBe(false);
-    expect(onPeerHealth.mock.calls).toEqual([["slow"], ["connected"]]);
+    expect(onPeerHealth.mock.calls).toEqual([["connected"], ["slow"], ["connected"]]);
   });
 
   it("ignores malformed traffic and recovers immediately on a late partner pong", () => {

@@ -20,8 +20,10 @@ const LOG_KEY = "partyLog";
 const SLOW_MS = 8000;
 const REJOIN_GAP_MS = 2000;
 const MAX_REJOIN_GAP_MS = 30000;
+const RECOVERY_COOLDOWN_MS = 30000;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const PEER_HEALTH_LABEL = {
+  verifying: "Verifying partner connection",
   connected: "Connected",
   slow: "Slow connection",
   unresponsive: "Partner unresponsive",
@@ -92,6 +94,8 @@ export function initPartyMenu({
   let onStartScreen = true;
   let session = null;
   let reconnectAttempt;
+  let recoveredAt = -Infinity;
+  let pendingGreeting = null;
   let paired = false;
   let resumeAt = null;
   let sharedSource = null;
@@ -127,38 +131,21 @@ export function initPartyMenu({
         reconnectAttempt = null;
         endSession();
         paired = true;
-        session = new SyncSession({
-          media,
-          leader: state.role === "host",
-          chatId: delivery.id,
-          resumeAt,
-          log,
-          send: (msg) => link.send(msg),
-          onVideoLink,
-          onSharedVideo(status, reason) {
-            if (status === "blocked" && !session?.sharedVideo) {
-              toast("Your partner pressed play. Press Play to join in.", { duration: 6000 });
-              return;
-            }
-            sharedStatus =
-              status === "failed" ? `${reason} Open the link again to retry.` : (reason ?? SHARED_VIDEO_LABEL[status]);
-            if (status === "waiting" || status === "blocked" || status === "failed") {
-              toast(sharedStatus, { type: status === "failed" ? "error" : "info", duration: 6000 });
-            }
-            render();
-          },
-          onPeerHealth: updatePeerHealth,
-          onMismatch: (local, remote) =>
-            toast(
-              `Your videos have different lengths (${formatTime(local)} here, ${formatTime(remote)} for your partner). Make sure you both opened the same version.`,
-              { type: "error", duration: 8000 },
-            ),
-        });
-        session.start();
+        pendingGreeting = rejoined ? "Reconnected." : "Partner connected.";
+        startSession();
         voiceUi.setConnected(true);
         voice.open(link, { leader: state.role === "host" });
         set({ status: "connected", error: "" });
-        toast(rejoined ? "Reconnected." : "Partner connected.", { type: "success" });
+      },
+      onPeerRestart() {
+        // The partner replaced its socket without leaving. Both sessions restart from a fresh hello,
+        // so the new connection can become ready instead of waiting on a hello that never comes.
+        if (!paired || !session) return;
+        log.add("partner.restarted", { role: state.role });
+        stopSession();
+        delivery.disconnect();
+        startSession();
+        set({ status: "connected", error: "" });
       },
       onMessage(msg) {
         if (msg.t.startsWith("rtc-")) {
@@ -247,12 +234,48 @@ export function initPartyMenu({
   });
 
   const endSession = () => {
-    session?.stop();
-    session = null;
+    stopSession();
     delivery.disconnect();
     voice.close();
     voiceUi.setConnected(false);
   };
+
+  const stopSession = () => {
+    session?.stop();
+    session = null;
+  };
+
+  function startSession() {
+    session = new SyncSession({
+      media,
+      leader: state.role === "host",
+      chatId: delivery.id,
+      resumeAt,
+      log,
+      send: (msg) => link.send(msg),
+      onVideoLink,
+      onSharedVideo(status, reason) {
+        if (status === "blocked" && !session?.sharedVideo) {
+          toast("Your partner pressed play. Press Play to join in.", { duration: 6000 });
+          return;
+        }
+        sharedStatus =
+          status === "failed" ? `${reason} Open the link again to retry.` : (reason ?? SHARED_VIDEO_LABEL[status]);
+        if (status === "waiting" || status === "blocked" || status === "failed") {
+          toast(sharedStatus, { type: status === "failed" ? "error" : "info", duration: 6000 });
+        }
+        render();
+      },
+      onPeerHealth: updatePeerHealth,
+      onStats: () => updatePeerHealth(),
+      onMismatch: (local, remote) =>
+        toast(
+          `Your videos have different lengths (${formatTime(local)} here, ${formatTime(remote)} for your partner). Make sure you both opened the same version.`,
+          { type: "error", duration: 8000 },
+        ),
+    });
+    session.start();
+  }
 
   for (const ev of ["play", "pause", "seeked", "ratechange"]) {
     video.addEventListener(ev, () => {
@@ -361,8 +384,21 @@ export function initPartyMenu({
     }
   }
 
+  /**
+   * The relay can stay online while the partner is unreachable. Reopen the socket so both browsers and the room
+   * rebuild their presence, instead of waiting forever on a session that will never answer.
+   */
+  function recoverPartner() {
+    const now = Date.now();
+    if (reconnectAttempt || state.status !== "connected" || now - recoveredAt < RECOVERY_COOLDOWN_MS) return;
+    recoveredAt = now;
+    log.add("peer.recovery", { role: state.role, latencyMs: Math.round(session?.latency ?? 0) });
+    void rejoin();
+  }
+
   function stopWithError(error = "") {
     reconnectAttempt = null;
+    pendingGreeting = null;
     paired = false;
     resumeAt = null;
     endSession();
@@ -380,14 +416,22 @@ export function initPartyMenu({
   }
 
   function peerHealthLabel() {
-    return PEER_HEALTH_LABEL[session?.peerHealth ?? "connected"];
+    const health = session?.peerHealth ?? "verifying";
+    const latency = session?.latency ? ` · ${Math.round(session.latency)} ms` : "";
+    return `${PEER_HEALTH_LABEL[health]}${health === "connected" ? latency : ""}`;
   }
 
-  function updatePeerHealth() {
+  function updatePeerHealth(health = session?.peerHealth) {
     const label = peerHealthLabel();
     const status = menu.querySelector("[data-peer-health]");
     if (status) status.textContent = `${label}.`;
     button.title = `Watch together · ${label.toLowerCase()}`;
+    if (health === "unresponsive") recoverPartner();
+    else if (health === "connected" && pendingGreeting) {
+      // The relay only proves someone occupies the other seat; wait for the partner to answer first.
+      toast(pendingGreeting, { type: "success" });
+      pendingGreeting = null;
+    }
   }
 
   function render() {

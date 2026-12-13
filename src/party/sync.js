@@ -6,6 +6,12 @@ import { noLog } from "./log.js";
 export const SEEK_DRIFT = 0.5;
 const ACTION_DRIFT = 0.15;
 const PAUSED_DRIFT = 0.05;
+// Drift between these bounds is corrected by nudging the playback rate. A seek would stutter, and small
+// differences are common after reconnecting, so the rate does the work instead.
+const SMOOTH_DRIFT = 0.12;
+const NUDGE_RATE = 0.03;
+// A correction can only run for a few seconds; its own timer ends it even when no further message arrives.
+const NUDGE_MS = 4000;
 export const HEARTBEAT_MS = 2000;
 const PING_MS = 5000;
 const PEER_SLOW_MS = 15000;
@@ -70,7 +76,8 @@ export class SyncSession {
    * @param {(local: number, remote: number) => void} [options.onMismatch] called when the two videos' lengths differ
    * @param {(url: string, shared: object) => void} [options.onVideoLink] opens a video shared by the partner
    * @param {(status: "waiting"|"buffering"|"playing"|"blocked"|"failed", reason?: string) => void} [options.onSharedVideo] reports shared link playback
-   * @param {(health: "connected"|"slow"|"unresponsive") => void} [options.onPeerHealth] called when partner activity changes
+   * @param {(health: "verifying"|"connected"|"slow"|"unresponsive") => void} [options.onPeerHealth] called when partner activity changes
+   * @param {(stats: { rttMs: number, latencyMs: number }) => void} [options.onStats] called after each partner round trip
    * @param {{ add: (event: string, data: object) => void }} [options.log]
    * @param {() => number} [options.now] clock in ms
    */
@@ -84,6 +91,7 @@ export class SyncSession {
     onVideoLink = () => {},
     onSharedVideo = () => {},
     onPeerHealth = () => {},
+    onStats = () => {},
     log = noLog,
     now = () => Date.now(),
   }) {
@@ -97,6 +105,7 @@ export class SyncSession {
     this.onVideoLink = onVideoLink;
     this.onSharedVideo = onSharedVideo;
     this.onPeerHealth = onPeerHealth;
+    this.onStats = onStats;
     this.log = log;
     this.now = now;
     this.latency = 0;
@@ -108,16 +117,21 @@ export class SyncSession {
     this.warned = null;
     this.expected = null;
     this.applying = false;
+    this.nudgeBase = null;
+    this.nudgeDelta = 0;
+    this.nudgeTimer = undefined;
     this.lastLocal = -Infinity;
     this.timers = [];
     this.lastPeerActivity = null;
-    this.peerHealth = "connected";
+    this.verified = false;
+    this.peerHealth = "verifying";
   }
 
   start() {
     if (this.lastPeerActivity !== null) return;
     this.lastPeerActivity = this.now();
-    this.peerHealth = "connected";
+    this.verified = false;
+    this.peerHealth = "verifying";
     this.checkPeerHealth();
     this.send(this.hello());
     this.ping();
@@ -128,27 +142,40 @@ export class SyncSession {
     this.timers.forEach(clearInterval);
     this.timers = [];
     clearTimeout(this.peerHealthTimer);
+    this.endNudge();
     this.lastPeerActivity = null;
+    this.verified = false;
     this.failSharedVideo("The connection to your partner was lost.", false);
   }
 
   recordPeerActivity() {
     if (this.lastPeerActivity === null) return;
     this.lastPeerActivity = this.now();
+    this.verified = true;
     if (this.peerHealth !== "connected") this.checkPeerHealth();
   }
 
   checkPeerHealth() {
     clearTimeout(this.peerHealthTimer);
     const idle = Math.max(0, this.now() - this.lastPeerActivity);
-    const health = idle >= PEER_UNRESPONSIVE_MS ? "unresponsive" : idle >= PEER_SLOW_MS ? "slow" : "connected";
+    const health = !this.verified
+      ? idle >= PEER_UNRESPONSIVE_MS
+        ? "unresponsive"
+        : idle >= PEER_SLOW_MS
+          ? "slow"
+          : "verifying"
+      : idle >= PEER_UNRESPONSIVE_MS
+        ? "unresponsive"
+        : idle >= PEER_SLOW_MS
+          ? "slow"
+          : "connected";
     if (health !== "unresponsive") {
       const deadline = health === "slow" ? PEER_UNRESPONSIVE_MS : PEER_SLOW_MS;
       this.peerHealthTimer = setTimeout(() => this.checkPeerHealth(), deadline - idle);
     }
     if (this.peerHealth === health) return;
     this.peerHealth = health;
-    this.log.add("peer.health", { state: health, idleMs: Math.round(idle) });
+    this.log.add("peer.health", { state: health, idleMs: Math.round(idle), verified: this.verified });
     if (health === "unresponsive") this.failSharedVideo("Your partner stopped responding.");
     this.onPeerHealth(health);
   }
@@ -218,6 +245,7 @@ export class SyncSession {
     this.lastLocal = -Infinity;
     this.resumeFromGuest = false;
     if (this.media.playing) this.media.pause();
+    this.endNudge();
     this.onSharedVideo("waiting");
     return shared;
   }
@@ -258,6 +286,7 @@ export class SyncSession {
     shared.active = false;
     clearTimeout(shared.starting?.timer);
     shared.starting = null;
+    this.endNudge();
     if (this.media.playing) this.media.pause();
     if (notify && shared.announced) this.sendSharedStatus("failed");
     this.onSharedVideo("failed", reason);
@@ -409,6 +438,20 @@ export class SyncSession {
   /** Call on the video's play, pause, seeked and ratechange events. */
   localChange() {
     if (!this.ready || this.isEcho()) return;
+    if (this.nudgeBase !== null) {
+      // The user now owns playback: keep a deliberately chosen speed, but drop a temporary correction.
+      const base = this.nudgeBase;
+      const atCorrection = Math.abs(this.media.rate - (base + this.nudgeDelta)) < 0.001;
+      this.clearNudge(false);
+      if (atCorrection) {
+        this.applying = true;
+        try {
+          this.media.setRate(base);
+        } finally {
+          this.applying = false;
+        }
+      }
+    }
     this.lastLocal = this.now();
     this.send(this.state("state"));
   }
@@ -499,6 +542,7 @@ export class SyncSession {
         if (elapsed > 30000) return;
         const oneWay = elapsed / 2;
         this.latency = this.latency ? this.latency * 0.7 + oneWay * 0.3 : oneWay;
+        this.onStats({ rttMs: Math.round(elapsed), latencyMs: Math.round(this.latency) });
         break;
       }
     }
@@ -525,8 +569,8 @@ export class SyncSession {
   }
 
   state(t) {
-    const { playing, time, rate } = this.media;
-    return { t, playing, time, rate, linkVersion: this.linkVersion };
+    const { playing, time } = this.media;
+    return { t, playing, time, rate: this.nominalRate(), linkVersion: this.linkVersion };
   }
 
   heartbeat() {
@@ -537,6 +581,13 @@ export class SyncSession {
     this.send({ t: "ping", sent: this.now() });
   }
 
+  /** The speed both viewers agreed on, ignoring a temporary drift-correction nudge. */
+  nominalRate() {
+    const nudged = this.nudgeBase === null ? null : this.nudgeBase + this.nudgeDelta;
+    // Only hide the nudge while the media is actually at the nudged speed; a manual speed change wins.
+    return nudged !== null && Math.abs(this.media.rate - nudged) < 0.001 ? this.nudgeBase : this.media.rate;
+  }
+
   apply({ playing, time, rate }, maxDrift) {
     const m = this.media;
     if (!this.ready) return;
@@ -544,14 +595,52 @@ export class SyncSession {
     this.expected = { playing, time: target, rate, at: this.now() };
     this.applying = true;
     try {
-      if (m.rate !== rate) m.setRate(rate);
-      if (Math.abs(m.time - target) > maxDrift) m.seek(target);
+      if (this.nudgeBase !== null && this.nudgeBase !== rate) this.endNudge();
+      if (this.nudgeBase === null && m.rate !== rate) m.setRate(rate);
+      const drift = target - m.time;
+      if (Math.abs(drift) > maxDrift) {
+        this.endNudge();
+        this.log.add("peer.seek", { driftMs: Math.round(drift * 1000), limitMs: Math.round(maxDrift * 1000) });
+        m.seek(target);
+      } else if (playing && Math.abs(drift) > SMOOTH_DRIFT) {
+        this.startNudge(drift);
+      } else {
+        this.endNudge();
+      }
       if (playing && !m.playing) void this.playMedia();
       else if (!playing && m.playing) m.pause();
     } finally {
       this.applying = false;
     }
     return true;
+  }
+
+  /** Moves the playback rate a few percent toward the partner's position instead of seeking. */
+  startNudge(drift) {
+    const base = this.expected.rate;
+    const direction = Math.sign(drift);
+    if (this.nudgeBase === base && Math.sign(this.nudgeDelta) === direction) return;
+    this.log.add("peer.nudge", { driftMs: Math.round(drift * 1000), direction });
+    this.nudgeBase = base;
+    this.nudgeDelta = direction * NUDGE_RATE * base;
+    clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = setTimeout(() => this.endNudge(), NUDGE_MS);
+    this.media.setRate(base + this.nudgeDelta);
+  }
+
+  endNudge() {
+    this.clearNudge(true);
+  }
+
+  /** Drops a correction without necessarily touching the media, e.g. when the user chose a new speed. */
+  clearNudge(restore) {
+    clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = undefined;
+    if (this.nudgeBase === null) return;
+    const base = this.nudgeBase;
+    this.nudgeBase = null;
+    this.nudgeDelta = 0;
+    if (restore && this.media.rate !== base) this.media.setRate(base);
   }
 
   isEcho() {
@@ -562,7 +651,10 @@ export class SyncSession {
     if (elapsed > SETTLE_MS) return false;
     const m = this.media;
     const time = e.time + (e.playing ? (elapsed / 1000) * e.rate : 0);
-    return m.playing === e.playing && m.rate === e.rate && Math.abs(m.time - time) <= SEEK_DRIFT;
+    // Only the exact rate this session set is an echo; a manual speed change still gets sent.
+    const sameRate =
+      this.nudgeBase === null ? m.rate === e.rate : Math.abs(m.rate - (this.nudgeBase + this.nudgeDelta)) < 0.001;
+    return m.playing === e.playing && sameRate && Math.abs(m.time - time) <= SEEK_DRIFT;
   }
 
   checkDuration() {
