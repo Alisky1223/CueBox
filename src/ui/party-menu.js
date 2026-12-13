@@ -295,7 +295,7 @@ export function initPartyMenu({
         session.failSharedVideo("Shared playback was stopped before both viewers started.");
       }
       if (paired && !link.connected && media.ready) resumeAt = Date.now();
-      session?.localChange();
+      session?.localChange(ev);
     });
   }
   video.addEventListener("canplay", () => {

@@ -120,6 +120,7 @@ export class SyncSession {
     this.nudgeBase = null;
     this.nudgeDelta = 0;
     this.nudgeTimer = undefined;
+    this.internalRate = null;
     this.lastLocal = -Infinity;
     this.timers = [];
     this.lastPeerActivity = null;
@@ -377,6 +378,7 @@ export class SyncSession {
     shared.remoteReady = shared.remoteBlocked = false;
     clearTimeout(shared.starting?.timer);
     shared.starting = null;
+    this.endNudge();
     if (this.media.playing) this.media.pause();
     this.onSharedVideo("buffering");
   }
@@ -407,6 +409,7 @@ export class SyncSession {
       shared.remoteBlocked = true;
       clearTimeout(shared.starting?.timer);
       shared.starting = null;
+      this.endNudge();
       if (this.media.playing) this.media.pause();
       this.onSharedVideo("waiting", "Waiting for your partner to press Play.");
       return;
@@ -436,7 +439,13 @@ export class SyncSession {
   }
 
   /** Call on the video's play, pause, seeked and ratechange events. */
-  localChange() {
+  localChange(event) {
+    if (event === "ratechange" && this.internalRate !== null) {
+      // A correction starting or ending is not a user speed change, even when its event arrives out of order.
+      const ours = Math.abs(this.media.rate - this.internalRate) < 0.001;
+      this.internalRate = null;
+      if (ours) return;
+    }
     if (!this.ready || this.isEcho()) return;
     if (this.nudgeBase !== null) {
       // The user now owns playback: keep a deliberately chosen speed, but drop a temporary correction.
@@ -446,7 +455,7 @@ export class SyncSession {
       if (atCorrection) {
         this.applying = true;
         try {
-          this.media.setRate(base);
+          this.setMediaRate(base);
         } finally {
           this.applying = false;
         }
@@ -596,7 +605,7 @@ export class SyncSession {
     this.applying = true;
     try {
       if (this.nudgeBase !== null && this.nudgeBase !== rate) this.endNudge();
-      if (this.nudgeBase === null && m.rate !== rate) m.setRate(rate);
+      if (this.nudgeBase === null && m.rate !== rate) this.setMediaRate(rate);
       const drift = target - m.time;
       if (Math.abs(drift) > maxDrift) {
         this.endNudge();
@@ -625,7 +634,7 @@ export class SyncSession {
     this.nudgeDelta = direction * NUDGE_RATE * base;
     clearTimeout(this.nudgeTimer);
     this.nudgeTimer = setTimeout(() => this.endNudge(), NUDGE_MS);
-    this.media.setRate(base + this.nudgeDelta);
+    this.setMediaRate(base + this.nudgeDelta);
   }
 
   endNudge() {
@@ -640,7 +649,13 @@ export class SyncSession {
     const base = this.nudgeBase;
     this.nudgeBase = null;
     this.nudgeDelta = 0;
-    if (restore && this.media.rate !== base) this.media.setRate(base);
+    if (restore && this.media.rate !== base) this.setMediaRate(base);
+  }
+
+  /** Sets the media speed and remembers it, so its asynchronous change event is not sent as a user action. */
+  setMediaRate(rate) {
+    this.internalRate = rate;
+    this.media.setRate(rate);
   }
 
   isEcho() {

@@ -563,8 +563,19 @@ describe("Watch Party replacement session", () => {
     expect(guest.status).toContainEqual([1, "Delivered"]);
 
     guest.media.seek(10);
-    guest.session.localChange();
+    guest.session.localChange("seeked");
     pipe(hostSocket, guestSocket2);
     expect(host.media.time).toBeCloseTo(10, 1);
+
+    // Both directions still control playback after the replacement.
+    host.media.pause();
+    host.session.localChange("pause");
+    pipe(hostSocket, guestSocket2);
+    expect(guest.media.playing).toBe(false);
+
+    guest.media.play();
+    guest.session.localChange("play");
+    pipe(hostSocket, guestSocket2);
+    expect(host.media.playing).toBe(true);
   });
 });

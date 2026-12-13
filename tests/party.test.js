@@ -41,10 +41,10 @@ function fakeMedia(duration = 100) {
     playing: false,
     rate: 1,
     onEvent: () => {},
-    play: () => ((m.playing = true), m.onEvent()),
-    pause: () => ((m.playing = false), m.onEvent()),
-    seek: (t) => ((m.time = t), m.onEvent()),
-    setRate: (r) => ((m.rate = r), m.onEvent()),
+    play: () => ((m.playing = true), m.onEvent("play")),
+    pause: () => ((m.playing = false), m.onEvent("pause")),
+    seek: (t) => ((m.time = t), m.onEvent("seeked")),
+    setRate: (r) => ((m.rate = r), m.onEvent("ratechange")),
   };
   return m;
 }
@@ -81,8 +81,8 @@ function pair({ hostDuration = 100, guestDuration = 100, hostResumeAt, guestResu
     onVideoLink: guestLink,
     send: (m) => queue.push([host, m]),
   });
-  hostMedia.onEvent = () => host.localChange();
-  guestMedia.onEvent = () => guest.localChange();
+  hostMedia.onEvent = (ev) => host.localChange(ev);
+  guestMedia.onEvent = (ev) => guest.localChange(ev);
   const advance = (ms) => {
     clock += ms;
     for (const m of [hostMedia, guestMedia]) if (m.playing) m.time += (ms / 1000) * m.rate;
@@ -230,18 +230,32 @@ describe("SyncSession", () => {
     session.stop();
   });
 
-  it("ends a correction on the leader without waiting for another partner message", () => {
+  it("ends a leader correction after a few seconds without announcing it", () => {
     const media = fakeMedia();
     media.time = 10;
     media.playing = true;
-    const session = new SyncSession({ media, leader: true, send: () => {} });
+    const sent = [];
+    let session;
+    // Browsers deliver media events asynchronously, after the call that changed the element.
+    media.onEvent = (ev) => setTimeout(() => session?.localChange(ev), 0);
+    session = new SyncSession({ media, leader: true, send: (msg) => sent.push(msg) });
     session.receive({ t: "hello", duration: 100 });
+    const before = sent.length;
     // The follower reports a time just far enough off to smooth rather than seek.
     session.receive({ t: "state", playing: true, time: media.time - 0.13, rate: 1 });
+    vi.advanceTimersByTime(1);
     expect(media.rate).toBeLessThan(1);
-    // Only the leader's own heartbeats run from here; the correction still has to end by itself.
+    expect(sent).toHaveLength(before);
+    // Only the leader's own heartbeats run from here; the correction still has to end by itself, and its
+    // ratechange arrives long after the echo window, so it must be suppressed on its own.
     vi.advanceTimersByTime(4000);
+    vi.advanceTimersByTime(1);
     expect(media.rate).toBe(1);
+    expect(sent).toHaveLength(before);
+    // A deliberate speed change still reaches the partner.
+    media.setRate(1.5);
+    vi.advanceTimersByTime(1);
+    expect(sent.at(-1)).toMatchObject({ t: "state", rate: 1.5 });
     session.stop();
   });
 
@@ -521,6 +535,17 @@ describe("shared link playback", () => {
     await Promise.resolve();
     p.flush();
     expect(p.hostMedia.playing && p.guestMedia.playing).toBe(true);
+  });
+
+  it("drops a drift correction when shared playback starts buffering", async () => {
+    const p = share();
+    await startBoth(p);
+    p.guestMedia.time -= 0.3;
+    p.advance(HEARTBEAT_MS);
+    expect(p.guestMedia.rate).toBeGreaterThan(1);
+    p.guest.sharedMediaWaiting(p.guest.sharedVideo);
+    expect(p.guestMedia.rate).toBe(1);
+    expect(p.guestMedia.playing).toBe(false);
   });
 
   it("pauses both during buffering and waits for a new playback confirmation before resuming", async () => {
