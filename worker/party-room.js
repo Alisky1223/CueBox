@@ -34,12 +34,13 @@ export class PartyRoom extends DurableObject {
       return rejectRoom("room-full", "This code is already in use.");
     }
     if (player === 2 && !peer) return rejectRoom("peer-unavailable", "No one is waiting with that code.");
-    if (current) this.release(current, false, 4001, "Reconnected");
 
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [String(player)]);
     const voiceRelay = params.get("voice") === "relay";
     server.serializeAttachment({ player, token, voiceRelay });
+    // Accept the replacement before dropping the old socket, so the partner is not told the seat went empty.
+    if (current) this.release(current, false, 4001, "Reconnected");
     server.send(
       JSON.stringify({
         type: "joined",
