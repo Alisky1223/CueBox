@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-13
+
 ### Fixed
 
 - **Watch together connection health** starts as _Verifying partner connection_ and only reports Connected after the partner's own updates arrive, so an open relay socket is no longer mistaken for a working session. The menu also shows the measured one-way latency.
